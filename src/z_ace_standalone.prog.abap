@@ -13264,7 +13264,7 @@ CLASS ZCL_ACE_PARSER IMPLEMENTATION.
           CHANGING cs_source = cs_source ).
       ENDIF.
 
-      " ── then parse_vars and parse_calcs — they read those bindings 
+      " ── then parse_vars and parse_calcs — they read those bindings
       IF lv_key2-name = 'DATA' OR lv_key2-name = 'CLASS-DATA' OR lv_key2-name = 'COMPUTE'.
         DATA(lo_vars2) = NEW zcl_ace_parse_vars( ).
         lo_vars2->zif_ace_stmt_handler~handle(
@@ -13754,8 +13754,6 @@ METHOD html_visual_toolbar.
   APPEND '<option value="loc">LOC</option><option value="lloc">LLOC</option><option value="cloc">CLOC</option><option value="cc">CC</option></select></label>' TO ct_html.
   APPEND '</div>' TO ct_html.
 ENDMETHOD.
-
-
 METHOD html_visual_script.
   APPEND '<script>' TO ct_html.
   APPEND '(function () {' TO ct_html.
@@ -13837,7 +13835,7 @@ METHOD html_visual_script.
   APPEND '    while (split < items.length - 1) {' TO ct_html.
   APPEND '      var next = Math.max(1, items[split][key]);' TO ct_html.
   APPEND '      if (Math.abs(left + next - sum / 2) > Math.abs(left - sum / 2)) break;' TO ct_html.
-  APPEND '      left += next;' TO ct_html.
+  APPEND '      left = left + next;' TO ct_html.
   APPEND '      split++;' TO ct_html.
   APPEND '    }' TO ct_html.
   APPEND '    var share = left / sum, first = items.slice(0, split), rest = items.slice(split);' TO ct_html.
@@ -13922,8 +13920,6 @@ METHOD html_visual_script.
   APPEND '}());' TO ct_html.
   APPEND '</script>' TO ct_html.
 ENDMETHOD.
-
-
 METHOD html_object.
 
   CLEAR: e_has_units, es_summary, es_totals.
@@ -19137,8 +19133,8 @@ ENDCLASS.
 
 ****************************************************
 INTERFACE lif_abapmerge_marker.
-* abapmerge 0.16.7 - 2026-12-08T09:49:09.752Z
-  CONSTANTS c_merge_timestamp TYPE string VALUE `2026-12-08T09:49:09.752Z`.
+* abapmerge 0.16.7 - 2026-12-08T15:34:06.473Z
+  CONSTANTS c_merge_timestamp TYPE string VALUE `2026-12-08T15:34:06.473Z`.
   CONSTANTS c_abapmerge_version TYPE string VALUE `0.16.7`.
 ENDINTERFACE.
 ****************************************************
