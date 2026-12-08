@@ -148,9 +148,15 @@ CLASS zcl_ace_metrics_window DEFINITION
       IMPORTING i_name     TYPE string
                 it_rows    TYPE tt_row
                 i_numbered TYPE abap_bool OPTIONAL
+                i_id       TYPE string OPTIONAL
       CHANGING  ct_html    TYPE w3htmltab.
 
     "! Page shell: doctype, CSS, opening <body>.
+    CLASS-METHODS html_visual_toolbar
+      CHANGING ct_html TYPE w3htmltab.
+    CLASS-METHODS html_visual_script
+      CHANGING ct_html TYPE w3htmltab.
+
     CLASS-METHODS html_head
       CHANGING ct_html TYPE w3htmltab.
 
@@ -359,6 +365,7 @@ METHOD build_html.
       i_program     = i_program
       i_title       = |Code Metrics: { i_program }|
       i_label       = |{ i_program }|
+      i_anchor      = 'metrics-single'
     IMPORTING
       e_has_units   = DATA(lv_has_units)
     CHANGING
@@ -370,6 +377,7 @@ METHOD build_html.
     RETURN.
   ENDIF.
 
+  html_visual_script( CHANGING ct_html = rv ).
   html_legend( CHANGING ct_html = rv ).
 
 ENDMETHOD.
@@ -386,9 +394,9 @@ METHOD build_html_package.
   DATA lv_idx      TYPE i.
   DATA lv_objects  TYPE i.
 
-  " One calculation per object, in the order the package tree lists them:
-  " programs first, then classes, interfaces, function groups.
-  LOOP AT it_objects INTO DATA(ls_obj).
+  DATA(lt_objects) = it_objects.
+  SORT lt_objects BY obj_name obj_type.
+  LOOP AT lt_objects INTO DATA(ls_obj).
     lv_idx += 1.
     DATA(lv_anchor) = |o{ lv_idx }|.
     DATA(lv_oname)  = CONV string( ls_obj-obj_name ).
@@ -426,13 +434,16 @@ METHOD build_html_package.
     RETURN.
   ENDIF.
 
-  APPEND |<p>Objects with code: <b>{ lv_objects }</b>| TO rv.
-  APPEND |&nbsp;&nbsp;Units analysed: <b>{ ls_pkg_tot-units }</b></p>| TO rv.
-  APPEND |<p>Total Cyclomatic Complexity: <b>{ ls_pkg_tot-cc }</b>| TO rv.
+  APPEND |<p>Objects with code: <b id="metrics-summary-count">{ lv_objects }</b>| TO rv.
+  APPEND |&nbsp;&nbsp;Units analysed: <b id="metrics-units">{ ls_pkg_tot-units }</b></p>| TO rv.
+  APPEND |<p>Total Cyclomatic Complexity: <b id="metrics-cc">{ ls_pkg_tot-cc }</b>| TO rv.
   APPEND |&nbsp;&nbsp;LOC / LLOC / CLOC / CLOC%: | &&
-         |<b>{ ls_pkg_tot-loc }</b> / <b>{ ls_pkg_tot-lloc }</b> / | TO rv.
-  APPEND |<b>{ ls_pkg_tot-cloc }</b> / | &&
-         |<b>{ pct( i_part = ls_pkg_tot-cloc i_whole = ls_pkg_tot-loc ) }</b></p>| TO rv.
+         |<b id="metrics-loc">{ ls_pkg_tot-loc }</b> / <b id="metrics-lloc">{ ls_pkg_tot-lloc }</b> / | TO rv.
+  APPEND |<b id="metrics-cloc">{ ls_pkg_tot-cloc }</b> / | &&
+         |<b id="metrics-ratio">{ pct( i_part = ls_pkg_tot-cloc i_whole = ls_pkg_tot-loc ) }</b></p>| TO rv.
+
+  html_visual_toolbar( CHANGING ct_html = rv ).
+  APPEND '<h3>Objects (<span id="metrics-count"></span>)</h3><div id="metrics-picker"></div>' TO rv.
 
   " eta / Vocab / Difficulty are dictionary-based and only defined inside one
   " object, so the package row sums what is summable and leaves those empty.
@@ -441,9 +452,12 @@ METHOD build_html_package.
   ls_pkg_row-length = ls_pkg_tot-n1 + ls_pkg_tot-n2.
   APPEND ls_pkg_row TO lt_overview.
 
-  html_section( EXPORTING i_name  = |Objects ({ lv_objects })|
+  APPEND '<div id="metrics-table-panel">' TO rv.
+  html_section( EXPORTING i_name  = ''
+                          i_id    = 'metrics-objects'
                           it_rows = lt_overview
                 CHANGING  ct_html = rv ).
+  APPEND '</div><div id="metrics-map" style="display:none"></div>' TO rv.
 
   APPEND LINES OF lt_details TO rv.
 
@@ -455,8 +469,195 @@ METHOD build_html_package.
     APPEND '</pre>' TO rv.
   ENDIF.
 
+  html_visual_script( CHANGING ct_html = rv ).
   html_legend( CHANGING ct_html = rv ).
 
+ENDMETHOD.
+
+
+METHOD html_visual_toolbar.
+  APPEND '<style>' TO ct_html.
+  APPEND '#metrics-toolbar{display:flex;align-items:center;gap:8px;margin:12px 0}' TO ct_html.
+  APPEND '#metrics-toolbar button,#metrics-toolbar select{font:inherit}' TO ct_html.
+  APPEND '#metrics-toolbar button[aria-pressed=true]{font-weight:bold;background:#D6E4F7}' TO ct_html.
+  APPEND '#metrics-picker{display:flex;flex-wrap:wrap;gap:4px 16px;margin:8px 0}' TO ct_html.
+  APPEND '#metrics-picker label{white-space:nowrap}' TO ct_html.
+  APPEND '#metrics-map svg text{font-family:Consolas,monospace;pointer-events:none}' TO ct_html.
+  APPEND '</style>' TO ct_html.
+  APPEND '<div id="metrics-toolbar">' TO ct_html.
+  APPEND '<button type="button" id="metrics-table-button" aria-pressed="true">Table</button>' TO ct_html.
+  APPEND '<button type="button" id="metrics-map-button" aria-pressed="false">Visual</button>' TO ct_html.
+  APPEND '<label style="display:none">Indicator <select id="metrics-indicator">' TO ct_html.
+  APPEND '<option value="loc">LOC</option><option value="lloc">LLOC</option><option value="cloc">CLOC</option><option value="cc">CC</option></select></label>' TO ct_html.
+  APPEND '</div>' TO ct_html.
+ENDMETHOD.
+
+
+METHOD html_visual_script.
+  APPEND '<script>' TO ct_html.
+  APPEND '(function () {' TO ct_html.
+  APPEND '  var d = document, ns = "http://www.w3.org/2000/svg";' TO ct_html.
+  APPEND '  function byId(id) { return d.getElementById(id); }' TO ct_html.
+  APPEND '  function array(list) { return Array.prototype.slice.call(list); }' TO ct_html.
+  APPEND '  function text(node, value) { node.textContent = value; }' TO ct_html.
+  APPEND '  function svg(tag, attributes, parent, label) {' TO ct_html.
+  APPEND '    var node = d.createElementNS(ns, tag);' TO ct_html.
+  APPEND '    Object.keys(attributes).forEach(function (key) { node.setAttribute(key, attributes[key]); });' TO ct_html.
+  APPEND '    if (label !== undefined) text(node, label);' TO ct_html.
+  APPEND '    parent.appendChild(node);' TO ct_html.
+  APPEND '    return node;' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  var table = byId("metrics-objects"), rows = table ? array(table.rows) : [];' TO ct_html.
+  APPEND '  var total = rows.pop(), single = byId("metrics-single");' TO ct_html.
+  APPEND '  var original = total ? array(total.cells).map(function (cell) { return cell.textContent; }) : [];' TO ct_html.
+  APPEND '  var map = byId("metrics-map"), indicator = byId("metrics-indicator");' TO ct_html.
+  APPEND '  var tableButton = byId("metrics-table-button"), mapButton = byId("metrics-map-button");' TO ct_html.
+  APPEND '  var picker = byId("metrics-picker"), showMap = false;' TO ct_html.
+  APPEND '  var objects = rows.slice(1).map(function (row) {' TO ct_html.
+  APPEND '    var link = row.cells[0].getElementsByTagName("a")[0];' TO ct_html.
+  APPEND '    var section = byId(link.getAttribute("href").slice(1));' TO ct_html.
+  APPEND '    var choice = d.createElement("input"), label = d.createElement("label");' TO ct_html.
+  APPEND '    choice.type = "checkbox";' TO ct_html.
+  APPEND '    choice.checked = true;' TO ct_html.
+  APPEND '    choice.onchange = refresh;' TO ct_html.
+  APPEND '    label.appendChild(choice);' TO ct_html.
+  APPEND '    label.appendChild(d.createTextNode(" " + link.textContent));' TO ct_html.
+  APPEND '    picker.appendChild(label);' TO ct_html.
+  APPEND '    return { name: link.textContent, row: row, section: section, choice: choice,' TO ct_html.
+  APPEND '      loc: Number(row.cells[15].textContent), cc: Number(row.cells[2].textContent), lloc: Number(row.cells[16].textContent), cloc: Number(row.cells[17].textContent),' TO ct_html.
+  APPEND '      units: readUnits(section) };' TO ct_html.
+  APPEND '  });' TO ct_html.
+  APPEND '  function readUnits(section) {' TO ct_html.
+  APPEND '    return array(section.querySelectorAll("[data-unit]")).map(function (unit) {' TO ct_html.
+  APPEND '      return { name: unit.getAttribute("data-unit"), loc: Number(unit.getAttribute("data-loc")),' TO ct_html.
+  APPEND '        cc: Number(unit.getAttribute("data-cc")), lloc: Number(unit.getAttribute("data-lloc")),' TO ct_html.
+  APPEND '        cloc: Number(unit.getAttribute("data-cloc")) };' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  var singleUnits = single ? readUnits(single) : [];' TO ct_html.
+  APPEND '  function time(seconds) {' TO ct_html.
+  APPEND '    seconds = Math.round(seconds);' TO ct_html.
+  APPEND '    var hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);' TO ct_html.
+  APPEND '    return hours ? hours + "h " + minutes + "m" : (minutes ? minutes + "m " : "") + seconds % 60 + "s";' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  function totals(selected) {' TO ct_html.
+  APPEND '    var columns = [1, 2, 4, 5, 6, 10, 12, 13, 14, 15, 16, 17], sums = {};' TO ct_html.
+  APPEND '    columns.forEach(function (column) {' TO ct_html.
+  APPEND '      sums[column] = selected.reduce(function (sum, item) {' TO ct_html.
+  APPEND '        var cell = item.row.cells[column];' TO ct_html.
+  APPEND '        return sum + Number(item.section.getAttribute("data-col-" + column) || cell.textContent.replace(",", "."));' TO ct_html.
+  APPEND '      }, 0);' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '    var ratio = sums[15] ? (100 * sums[17] / sums[15]).toFixed(1) + "%" : "-";' TO ct_html.
+  APPEND '    columns.forEach(function (column) {' TO ct_html.
+  APPEND '      var value = sums[column];' TO ct_html.
+  APPEND '      if (column === 13) value = time(value);' TO ct_html.
+  APPEND '      else if (column === 10 || column === 12 || column === 14) value = value.toFixed(2);' TO ct_html.
+  APPEND '      text(total.cells[column], selected.length === objects.length ? original[column] : value);' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '    text(total.cells[18], selected.length === objects.length ? original[18] : ratio);' TO ct_html.
+  APPEND '    text(byId("metrics-count"), selected.length + "/" + objects.length);' TO ct_html.
+  APPEND '    text(byId("metrics-summary-count"), selected.length);' TO ct_html.
+  APPEND '    text(byId("metrics-units"), sums[1]);' TO ct_html.
+  APPEND '    text(byId("metrics-cc"), sums[2]);' TO ct_html.
+  APPEND '    text(byId("metrics-loc"), sums[15]);' TO ct_html.
+  APPEND '    text(byId("metrics-lloc"), sums[16]);' TO ct_html.
+  APPEND '    text(byId("metrics-cloc"), sums[17]);' TO ct_html.
+  APPEND '    text(byId("metrics-ratio"), total.cells[18].textContent);' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  /* Split the long side in proportion to the selected metric. */' TO ct_html.
+  APPEND '  function layout(items, key, x, y, w, h, draw) {' TO ct_html.
+  APPEND '    if (!items.length) return;' TO ct_html.
+  APPEND '    if (items.length === 1) { draw(items[0], x, y, w, h); return; }' TO ct_html.
+  APPEND '    var sum = items.reduce(function (n, item) { return n + Math.max(1, item[key]); }, 0);' TO ct_html.
+  APPEND '    var split = 1, left = Math.max(1, items[0][key]);' TO ct_html.
+  APPEND '    while (split < items.length - 1) {' TO ct_html.
+  APPEND '      var next = Math.max(1, items[split][key]);' TO ct_html.
+  APPEND '      if (Math.abs(left + next - sum / 2) > Math.abs(left - sum / 2)) break;' TO ct_html.
+  APPEND '      left += next;' TO ct_html.
+  APPEND '      split++;' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '    var share = left / sum, first = items.slice(0, split), rest = items.slice(split);' TO ct_html.
+  APPEND '    if (w >= h) {' TO ct_html.
+  APPEND '      layout(first, key, x, y, w * share, h, draw);' TO ct_html.
+  APPEND '      layout(rest, key, x + w * share, y, w * (1 - share), h, draw);' TO ct_html.
+  APPEND '    } else {' TO ct_html.
+  APPEND '      layout(first, key, x, y, w, h * share, draw);' TO ct_html.
+  APPEND '      layout(rest, key, x, y + h * share, w, h * (1 - share), draw);' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  function paint(selected) {' TO ct_html.
+  APPEND '    text(map, "");' TO ct_html.
+  APPEND '    if (!single && !selected.length) { text(map, "No objects selected."); return; }' TO ct_html.
+  APPEND '    var key = indicator.value, width = Math.max(360, map.clientWidth), height = 700;' TO ct_html.
+  APPEND '    var chart = svg("svg", { viewBox: "0 0 " + width + " " + height, width: "100%", height: height,' TO ct_html.
+  APPEND '      role: "img", "aria-label": (single ? "Code metrics by " : "Package metrics by ") + key.toUpperCase() }, map);' TO ct_html.
+  APPEND '    var units = single ? singleUnits : selected.reduce(function (all, item) { return all.concat(item.units); }, []);' TO ct_html.
+  APPEND '    var unitMax = units.reduce(function (max, unit) { return Math.max(max, unit[key]); }, 1);' TO ct_html.
+  APPEND '    function sorted(items) { return items.slice().sort(function (a, b) { return b[key] - a[key]; }); }' TO ct_html.
+  APPEND '    function tile(parent, item, x, y, w, h, fill) {' TO ct_html.
+  APPEND '      var box = svg("svg", { x: x, y: y, width: w, height: h, overflow: "hidden" }, parent);' TO ct_html.
+  APPEND '      svg("rect", { width: w, height: h, fill: fill, stroke: "#fff" }, box);' TO ct_html.
+  APPEND '      var value = String(item[key]);' TO ct_html.
+  APPEND '      svg("title", {}, box, item.name + " | " + key.toUpperCase() + " " + value);' TO ct_html.
+  APPEND '      var name = item.name.toLowerCase().replace(/[a-z]/, function (letter) { return letter.toUpperCase(); });' TO ct_html.
+  APPEND '      var pad = Math.min(4, w / 8, h / 8), charWidth = 0.64;' TO ct_html.
+  APPEND '      var available = w - 2 * pad;' TO ct_html.
+  APPEND '      var size = Math.min(12, h - 2 * pad, available / (value.length * charWidth));' TO ct_html.
+  APPEND '      svg("text", { x: w - pad, y: pad + size * .8, "text-anchor": "end",' TO ct_html.
+  APPEND '        "font-size": size, "font-weight": "bold", fill: "#172c50" }, box, value);' TO ct_html.
+  APPEND '      var lineHeight = 14, fontSize = 12, line = 0;' TO ct_html.
+  APPEND '      var valueWidth = value.length * size * charWidth;' TO ct_html.
+  APPEND '      while (name && pad + line * lineHeight + fontSize <= h - pad) {' TO ct_html.
+  APPEND '        var width = line === 0 ? available - valueWidth - pad : available;' TO ct_html.
+  APPEND '        var chars = Math.floor(width / (fontSize * charWidth));' TO ct_html.
+  APPEND '        var baseline = pad + line * lineHeight + fontSize * .8;' TO ct_html.
+  APPEND '        line++;' TO ct_html.
+  APPEND '        if (chars < 2) continue;' TO ct_html.
+  APPEND '        var last = pad + line * lineHeight + fontSize > h - pad;' TO ct_html.
+  APPEND '        var cut = chars;' TO ct_html.
+  APPEND '        if (!last && name.length > chars) {' TO ct_html.
+  APPEND '          var separator = Math.max(name.lastIndexOf("_", chars - 1), name.lastIndexOf("/", chars - 1));' TO ct_html.
+  APPEND '          if (separator >= chars / 2) cut = separator + 1;' TO ct_html.
+  APPEND '        }' TO ct_html.
+  APPEND '        var label = last && name.length > chars ? name.slice(0, chars - 1) + "…" : name.slice(0, cut);' TO ct_html.
+  APPEND '        svg("text", { x: pad, y: baseline, "font-size": fontSize, fill: "#172c50" }, box, label);' TO ct_html.
+  APPEND '        name = name.slice(cut);' TO ct_html.
+  APPEND '      }' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '    function drawUnit(unit, x, y, w, h) {' TO ct_html.
+  APPEND '      var rank = unit[key] / unitMax, fill = rank > .67 ? "#efb3a5" : rank > .33 ? "#f5db99" : "#c8e0cc";' TO ct_html.
+  APPEND '      tile(chart, unit, x, y, w, h, fill);' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '    if (single) { layout(sorted(units), key, 0, 0, width, height, drawUnit); return; }' TO ct_html.
+  APPEND '    layout(sorted(selected), key, 0, 0, width, height, function (item, x, y, w, h) {' TO ct_html.
+  APPEND '      var header = Math.min(h, 21);' TO ct_html.
+  APPEND '      tile(chart, item, x, y, w, header, "#bdd7ee");' TO ct_html.
+  APPEND '      if (h <= header) return;' TO ct_html.
+  APPEND '      layout(sorted(item.units), key, x, y + header, w, h - header, drawUnit);' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  function refresh() {' TO ct_html.
+  APPEND '    var selected = objects.filter(function (item) { return item.choice.checked; });' TO ct_html.
+  APPEND '    objects.forEach(function (item) {' TO ct_html.
+  APPEND '      item.row.style.display = item.choice.checked ? "" : "none";' TO ct_html.
+  APPEND '      item.section.style.display = item.choice.checked && !showMap ? "" : "none";' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '    byId("metrics-table-panel").style.display = showMap ? "none" : "";' TO ct_html.
+  APPEND '    map.style.display = showMap ? "" : "none";' TO ct_html.
+  APPEND '    indicator.parentNode.style.display = showMap ? "" : "none";' TO ct_html.
+  APPEND '    tableButton.setAttribute("aria-pressed", String(!showMap));' TO ct_html.
+  APPEND '    mapButton.setAttribute("aria-pressed", String(showMap));' TO ct_html.
+  APPEND '    if (total) totals(selected);' TO ct_html.
+  APPEND '    if (showMap) paint(selected);' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  tableButton.onclick = function () { showMap = false; refresh(); };' TO ct_html.
+  APPEND '  mapButton.onclick = function () { showMap = true; refresh(); };' TO ct_html.
+  APPEND '  indicator.onchange = refresh;' TO ct_html.
+  APPEND '  mapButton.disabled = !d.createElementNS;' TO ct_html.
+  APPEND '  refresh();' TO ct_html.
+  APPEND '}());' TO ct_html.
+  APPEND '</script>' TO ct_html.
 ENDMETHOD.
 
 
@@ -549,7 +750,21 @@ METHOD html_object.
   IF i_anchor IS INITIAL.
     APPEND |<h2>{ i_title }</h2>| TO ct_html.
   ELSE.
-    APPEND |<h2 id="{ i_anchor }">{ i_title }</h2>| TO ct_html.
+    APPEND |<div id="{ i_anchor }"| TO ct_html.
+    APPEND | data-col-10="{ CONV decfloat34( ls_tot-vol ) NUMBER = RAW }"| TO ct_html.
+    APPEND | data-col-12="{ CONV decfloat34( ls_tot-eff ) NUMBER = RAW }"| TO ct_html.
+    APPEND | data-col-13="{ CONV decfloat34( ls_tot-time_t ) NUMBER = RAW }"| TO ct_html.
+    APPEND | data-col-14="{ CONV decfloat34( ls_tot-bugs ) NUMBER = RAW }">| TO ct_html.
+    APPEND |<h2>{ i_title }</h2><div style="display:none">| TO ct_html.
+    LOOP AT ls_result-units INTO ls_u.
+      DATA(lv_unit_title) = ls_u-unit_name.
+      IF ls_u-unit_type = 'METHOD'.
+        split_unit_name( EXPORTING i_unit_name = ls_u-unit_name IMPORTING e_method = lv_unit_title ).
+      ENDIF.
+      APPEND |<span data-unit="{ escape( val = lv_unit_title format = cl_abap_format=>e_html_attr ) }"| TO ct_html.
+      APPEND | data-cc="{ ls_u-cyclomatic }" data-loc="{ ls_u-loc }" data-lloc="{ ls_u-lloc }" data-cloc="{ ls_u-cloc }"></span>| TO ct_html.
+    ENDLOOP.
+    APPEND '</div>' TO ct_html.
   ENDIF.
   APPEND |<p>Units analysed: <b>{ lines( ls_result-units ) }</b></p>| TO ct_html.
   APPEND |<p>Total Cyclomatic Complexity: <b>{ ls_tot-cc }</b>| TO ct_html.
@@ -562,6 +777,11 @@ METHOD html_object.
   APPEND |<p>LOC / LLOC / CLOC / CLOC%: | &&
          |<b>{ ls_tot-loc }</b> / <b>{ ls_tot-lloc }</b> / | TO ct_html.
   APPEND |<b>{ ls_tot-cloc }</b> / <b>{ lv_ratio }</b></p>| TO ct_html.
+
+  IF i_anchor = 'metrics-single'.
+    html_visual_toolbar( CHANGING ct_html = ct_html ).
+    APPEND '<div id="metrics-table-panel">' TO ct_html.
+  ENDIF.
 
   html_section( EXPORTING i_name = 'Total' it_rows = lt_total CHANGING ct_html = ct_html ).
 
@@ -643,6 +863,12 @@ METHOD html_object.
       it_rows    = lt_all
       i_numbered = abap_true
       CHANGING ct_html = ct_html ).
+  ENDIF.
+  IF i_anchor = 'metrics-single'.
+    APPEND '</div><div id="metrics-map" style="display:none"></div>' TO ct_html.
+  ENDIF.
+  IF i_anchor IS NOT INITIAL.
+    APPEND '</div>' TO ct_html.
   ENDIF.
 
 ENDMETHOD.
@@ -773,8 +999,14 @@ ENDMETHOD.
 
 
 METHOD html_section.
-  APPEND |<h3>{ i_name }</h3>| TO ct_html.
-  APPEND '<table>' TO ct_html.
+  IF i_name IS NOT INITIAL.
+    APPEND |<h3>{ i_name }</h3>| TO ct_html.
+  ENDIF.
+  IF i_id IS INITIAL.
+    APPEND '<table>' TO ct_html.
+  ELSE.
+    APPEND |<table id="{ i_id }">| TO ct_html.
+  ENDIF.
   IF i_numbered = abap_true.
     APPEND '<tr><th>№</th>' TO ct_html.
     APPEND '<th>Name</th><th>CC</th><th>Risk</th>' TO ct_html.
@@ -790,7 +1022,8 @@ METHOD html_section.
   DATA lv_num TYPE i.
   LOOP AT it_rows INTO DATA(ls_row).
     lv_num += 1.
-    IF ls_row-name CS 'TOTAL'.
+    IF ( i_id = 'metrics-objects' AND lv_num = lines( it_rows ) )
+      OR ( i_id IS INITIAL AND ls_row-name CS 'TOTAL' ).
       APPEND '<tr class="tot">' TO ct_html.
       IF i_numbered = abap_true.
         " numbered tables: (empty) | Name | CC | ...

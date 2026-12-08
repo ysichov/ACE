@@ -16,9 +16,11 @@
   " & https://github.com/oisee/vibing-steampunk
 
   " Main input fields for selecting the source object
+INTERFACE zif_ace_walk DEFERRED.
 INTERFACE zif_ace_stmt_handler DEFERRED.
 INTERFACE zif_ace_parse_data DEFERRED.
 CLASS zcl_ace_window DEFINITION DEFERRED.
+CLASS zcl_ace_walk DEFINITION DEFERRED.
 CLASS zcl_ace_tree_builder DEFINITION DEFERRED.
 CLASS zcl_ace_text_viewer DEFINITION DEFERRED.
 CLASS zcl_ace_table_viewer DEFINITION DEFERRED.
@@ -42,6 +44,7 @@ CLASS zcl_ace_metrics DEFINITION DEFERRED.
 CLASS zcl_ace_mermaid DEFINITION DEFERRED.
 CLASS zcl_ace_keywords DEFINITION DEFERRED.
 CLASS zcl_ace_html_viewer DEFINITION DEFERRED.
+CLASS zcl_ace_flow DEFINITION DEFERRED.
 CLASS zcl_ace_exprs DEFINITION DEFERRED.
 CLASS zcl_ace_combi_node DEFINITION DEFERRED.
 CLASS zcl_ace_combi DEFINITION DEFERRED.
@@ -303,6 +306,38 @@ INTERFACE zif_ace_parse_data.
   TYPES:
     tt_pkg_obj TYPE STANDARD TABLE OF ts_pkg_obj WITH DEFAULT KEY .
 
+  " --- one executed step of the code-flow walk ---
+  " Canonical home of the step table ZCL_ACE_SOURCE_PARSER fills. It lived on
+  " ZCL_ACE, which made every walk depend on the GUI controller; the walk
+  " itself needs nothing from it.
+  TYPES:
+    BEGIN OF ts_step_counter,
+      step       TYPE i,
+      stacklevel TYPE tpda_stack_level,
+      line       TYPE tpda_sc_line,
+      eventtype  TYPE string,
+      eventname  TYPE string,
+      class      TYPE string,
+      first      TYPE boolean,
+      last       TYPE boolean,
+      program    TYPE tpda_program,
+      include    TYPE tpda_include,
+      time       LIKE sy-uzeit,
+    END OF ts_step_counter .
+  TYPES:
+    tt_step_counter TYPE STANDARD TABLE OF ts_step_counter
+                      WITH NON-UNIQUE KEY program include line eventtype eventname .
+
+  " --- a call the walk has already descended into ---
+  TYPES:
+    BEGIN OF ts_call,
+      include TYPE string,
+      ev_name TYPE string,
+      class   TYPE string,
+    END OF ts_call .
+  TYPES:
+    tt_call TYPE STANDARD TABLE OF ts_call WITH EMPTY KEY .
+
   " --- main aggregate ---
   TYPES:
     BEGIN OF ts_parse_data,
@@ -339,6 +374,32 @@ INTERFACE zif_ace_stmt_handler.
       !i_section   TYPE string OPTIONAL
     CHANGING
       !cs_source   TYPE zif_ace_parse_data=>ts_parse_data .
+
+ENDINTERFACE.
+
+INTERFACE zif_ace_walk.
+
+  " The two values a walk has to start from, as constants: an interface
+  " attribute cannot carry VALUE - only a constant can - so every
+  " implementation assigns these in its own constructor, which is what
+  " ZCL_ACE_WINDOW has always done.
+  "! Depth the walk follows a call chain to before it stops.
+  CONSTANTS c_hist_depth TYPE i VALUE 19 .
+  "! "Only Z" on. Cleared, the walk descends into SAP's own code.
+  CONSTANTS c_only_z TYPE x VALUE '01' .
+
+  " The parse the walk reads from and fills as it resolves calls.
+  DATA ms_sources TYPE zif_ace_parse_data=>ts_parse_data .
+  " "Only Z" - whether the walk stays out of SAP's own code.
+  DATA m_zcode TYPE x .
+  " How deep the walk follows a call chain before it stops.
+  DATA m_hist_depth TYPE i .
+  " Calls already descended into, so a cycle ends.
+  DATA mt_calls TYPE zif_ace_parse_data=>tt_call .
+  " The walk's answer: the units in the order the code would run them.
+  DATA mt_steps TYPE zif_ace_parse_data=>tt_step_counter .
+  " Number of the step written last.
+  DATA m_step TYPE i .
 
 ENDINTERFACE.
 
@@ -418,20 +479,7 @@ public section.
         prg        TYPE program,
         include    TYPE tpda_include,
       END OF t_stack .
-  types:
-    BEGIN OF t_step_counter,
-        step       TYPE i,
-        stacklevel TYPE tpda_stack_level,
-        line       TYPE tpda_sc_line,
-        eventtype  TYPE string,
-        eventname  TYPE string,
-        class      TYPE string,
-        first      TYPE boolean,
-        last       TYPE boolean,
-        program    TYPE tpda_program,
-        include    TYPE tpda_include,
-        time       LIKE sy-uzeit,
-      END OF t_step_counter .
+  types T_STEP_COUNTER type ZIF_ACE_PARSE_DATA=>TS_STEP_COUNTER .
   " --- aliases for the canonical types in ZIF_ACE_PARSE_DATA ---
   types TS_PARAM_BINDING type ZIF_ACE_PARSE_DATA=>TS_PARAM_BINDING .
   types TT_PARAM_BINDINGS type ZIF_ACE_PARSE_DATA=>TT_PARAM_BINDINGS .
@@ -489,12 +537,7 @@ public section.
         enh_id   TYPE i,
         var_name TYPE string,
       END OF ts_tree .
-  types:
-    BEGIN OF ts_call,
-        include TYPE string,
-        ev_name TYPE string,
-        class   TYPE string,
-      END OF ts_call .
+  types TS_CALL type ZIF_ACE_PARSE_DATA=>TS_CALL .
   types:
     BEGIN OF t_sel_var,
         name      TYPE string,
@@ -552,9 +595,9 @@ public section.
   data MT_PKG_OBJECTS type ZIF_ACE_PARSE_DATA=>TT_PKG_OBJ .
   data MV_SHOW_PARSE_TIME type ABAP_BOOL .
   data M_COUNTER type I .
-  data:
-    mt_steps          TYPE  TABLE OF zcl_ace=>t_step_counter WITH NON-UNIQUE KEY program include line eventtype eventname .
-  data M_STEP type I .
+  " MT_STEPS and M_STEP moved to ZCL_ACE_WINDOW, which owns them through
+  " ZIF_ACE_WALK: the walk that fills them must run where there is no
+  " viewer at all. Reach them as MO_WINDOW->MT_STEPS.
     "DATA m_stop_stack TYPE i .
     "DATA m_debug TYPE x .
   data I_STEP type BOOLEAN .
@@ -573,7 +616,8 @@ public section.
       !I_PROG type PROG optional
       !I_PACKAGE type DEVCLASS optional
       !I_NEW_PARSER type ABAP_BOOL default ABAP_FALSE
-      !I_SHOW_PARSE_TIME type ABAP_BOOL default ABAP_FALSE .
+      !I_SHOW_PARSE_TIME type ABAP_BOOL default ABAP_FALSE
+      !I_HEADLESS type ABAP_BOOL default ABAP_FALSE .
   methods SHOW .
   methods SHOW_PACKAGE .
   methods ENSURE_PACKAGE_PARSED .
@@ -713,6 +757,8 @@ CLASS zcl_ace_code_html DEFINITION
     "! IF/ELSEIF/ELSE, CASE/WHEN, LOOP/DO/WHILE, TRY/CATCH and the enclosing
     "! METHOD/FORM. Plain statements are left out — the point is the shape of
     "! the branch, not its every line.
+    "! @parameter i_offset | source line IT_SOURCE starts at, when it is a slice
+    "!                       of the include IO_SCAN and IT_KW were built for
     CLASS-METHODS build_scheme
       IMPORTING it_source     TYPE STANDARD TABLE
                 it_kw         TYPE zif_ace_parse_data=>tt_kword OPTIONAL
@@ -720,6 +766,7 @@ CLASS zcl_ace_code_html DEFINITION
                 i_title       TYPE string OPTIONAL
                 it_expanded   TYPE tt_lines OPTIONAL
                 i_expand_all  TYPE abap_bool DEFAULT abap_false
+                i_offset      TYPE i DEFAULT 1
       RETURNING VALUE(rv_mm)  TYPE string.
 
     "! Plain-text skeleton of the same source, for feeding an LLM: structure,
@@ -881,13 +928,27 @@ CLASS zcl_ace_code_html DEFINITION
     "! Whole statement text: the line plus its continuation lines, which
     "! carry no keyword of their own. A call shown as just "obj->meth(" says
     "! nothing about what is passed to it.
+    "! @parameter i_no_comments | drop what is commented out of each line
+    "!                            before joining them. The diagram wants the
+    "!                            statement; the skeleton wants the line as
+    "!                            the author wrote it.
     CLASS-METHODS stmt_text
       IMPORTING it_lines      TYPE tt_line
                 i_line        TYPE i
+                i_no_comments TYPE abap_bool DEFAULT abap_false
+      RETURNING VALUE(r_text) TYPE string.
+
+    "! One source line without its comment. A star in the first column makes
+    "! the whole line one; anywhere else a comment starts at the first
+    "! quotation mark that is not inside a literal.
+    CLASS-METHODS strip_comment
+      IMPORTING i_text        TYPE string
       RETURNING VALUE(r_text) TYPE string.
 
     "! Source text of a structure line, trimmed and stripped of the
-    "! characters that would break a mermaid label.
+    "! characters that would break a mermaid label. The comment goes too: a
+    "! node is there to show the shape of the branch, and a sentence about
+    "! why it is there crowds out the condition itself.
     CLASS-METHODS scheme_label
       IMPORTING i_text        TYPE string
       RETURNING VALUE(r_text) TYPE string.
@@ -1023,6 +1084,74 @@ CLASS zcl_ace_exprs DEFINITION
     CLASS-METHODS expr_loop_source RETURNING VALUE(r) TYPE REF TO zcl_ace_combi_node.
     CLASS-METHODS expr_loop_target RETURNING VALUE(r) TYPE REF TO zcl_ace_combi_node.
     CLASS-METHODS expr_for      RETURNING VALUE(r) TYPE REF TO zcl_ace_combi_node.
+
+ENDCLASS.
+"! <p class="shorttext synchronized">Code-flow diagram, without a GUI</p>
+"! The flow picture as a pure function of the step table and the parse. It
+"! was a class-method of ZCL_ACE_MERMAID, which inherits from ZCL_ACE_POPUP
+"! and so could not be loaded where there is no SAP GUI - although the
+"! drawing itself never touched a control. ZCL_ACE_MERMAID keeps the window
+"! and calls this; an ADT resource calls it with no window at all.
+CLASS zcl_ace_flow DEFINITION
+  FINAL
+  CREATE PUBLIC .
+
+  PUBLIC SECTION.
+
+    " Maps a mermaid node id to the source unit it represents, so a click
+    " on the rendered block can open its source in a popup.
+    TYPES:
+      BEGIN OF ts_node_map,
+        node_id TYPE string,
+        class   TYPE string,
+        event   TYPE string,
+        name    TYPE string,
+        include TYPE program,
+      END OF ts_node_map .
+    TYPES tt_node_map TYPE STANDARD TABLE OF ts_node_map WITH KEY node_id .
+    " The step table as a drawing takes it. ZIF_ACE_WALK keeps its own with a
+    " longer key; this is the plain list, which is all the picture needs.
+    TYPES tt_flow_steps TYPE STANDARD TABLE OF zif_ace_parse_data=>ts_step_counter WITH EMPTY KEY .
+
+    " Which unit calls which, in the order the code would run. It is a
+    " function of the steps and the parse and of nothing else - no window, no
+    " viewer, no control - so it also answers where there is no SAP GUI at all.
+    " CHANGING, not IMPORTING: drawing the focused map dips back into the
+    " parser for call bindings that were never resolved, and that fills them
+    " into the parse. The caller keeps the work rather than paying for it again.
+    CLASS-METHODS build_steps_flow
+      IMPORTING
+        !it_steps      TYPE tt_flow_steps
+        !i_direction   TYPE ui_func OPTIONAL
+        !i_with_params TYPE boolean OPTIONAL
+        !i_all_methods TYPE boolean DEFAULT abap_false
+        !i_type        TYPE string DEFAULT 'CALLS'
+        !i_focus       TYPE progname OPTIONAL
+      EXPORTING
+        !et_node_map   TYPE tt_node_map
+      CHANGING
+        !cs_parse_data TYPE zif_ace_parse_data=>ts_parse_data
+      RETURNING
+        VALUE(rv_mm)   TYPE string .
+
+    " Strips CR/LF/TAB from a node label - such characters leak in from
+    " CRLF source tokens and break mermaid parsing inside a label string.
+    CLASS-METHODS clean_label
+      IMPORTING
+        !i_text        TYPE string
+      RETURNING
+        VALUE(rv_text) TYPE string .
+
+  PRIVATE SECTION.
+
+    " Static: the drawing is a class-method, and the short form it calls them
+    " by is only open to static methods. Neither touches an instance.
+    CLASS-METHODS format_node_label
+      IMPORTING
+        !i_code         TYPE string
+        !i_maxlen       TYPE i DEFAULT 50
+      RETURNING
+        VALUE(rv_label) TYPE string .
 
 ENDCLASS.
 "! Aggregates all ABAP keywords from the grammar definitions in
@@ -1180,12 +1309,38 @@ TYPES:
     class_totals     TYPE tt_class_results,
   END OF ts_result.
 
+  types:
+    "--- where one code unit begins and ends inside its include ---
+    BEGIN OF ts_unit_boundary,
+        stmt_from TYPE i,        " first statement of the unit, in the scan
+        stmt_to   TYPE i,        " its closing statement
+        line_from TYPE i,        " source line that first statement starts on
+        line_to   TYPE i,        " source line the closing statement ends on
+        unit_type TYPE string,   " METHOD / FORM / MODULE / FUNCTION / EVENT
+        unit_name TYPE string,
+        class     TYPE string,
+        qname     TYPE string,   " CLASS=>METHOD, or UNIT_NAME where there is no class
+      END OF ts_unit_boundary .
+  types:
+    tt_unit_boundaries TYPE SORTED TABLE OF ts_unit_boundary
+      WITH UNIQUE KEY stmt_from .
+
   class-methods CALCULATE
     importing
       !IS_PARSE_DATA type ZIF_ACE_PARSE_DATA=>TS_PARSE_DATA
       !I_PROGRAM type PROGRAM
     returning
       value(RS_RESULT) type TS_RESULT .
+  "! Every code unit of one include, by statement for the metrics and by
+  "! source line for whoever needs the text itself. Public because the branch
+  "! scheme asks the same question — it draws one unit, and a second walk to
+  "! find where that unit sits would drift away from this one.
+  class-methods UNIT_BOUNDARIES
+    importing
+      !IS_PARSE_DATA type ZIF_ACE_PARSE_DATA=>TS_PARSE_DATA
+      !IS_PROG type ZIF_ACE_PARSE_DATA=>TS_PROG
+    returning
+      value(RT_BOUNDARIES) type TT_UNIT_BOUNDARIES .
 private section.
 
   types:
@@ -1372,9 +1527,15 @@ CLASS zcl_ace_metrics_window DEFINITION
       IMPORTING i_name     TYPE string
                 it_rows    TYPE tt_row
                 i_numbered TYPE abap_bool OPTIONAL
+                i_id       TYPE string OPTIONAL
       CHANGING  ct_html    TYPE w3htmltab.
 
     "! Page shell: doctype, CSS, opening <body>.
+    CLASS-METHODS html_visual_toolbar
+      CHANGING ct_html TYPE w3htmltab.
+    CLASS-METHODS html_visual_script
+      CHANGING ct_html TYPE w3htmltab.
+
     CLASS-METHODS html_head
       CHANGING ct_html TYPE w3htmltab.
 
@@ -1427,6 +1588,17 @@ PUBLIC SECTION.
       !i_stmt_idx TYPE i DEFAULT 0
       !i_evtype   TYPE string OPTIONAL
       !i_ev_name  TYPE string OPTIONAL
+    CHANGING
+      !cs_source  TYPE zif_ace_parse_data=>ts_parse_data .
+
+  "! Fills TT_CALLS for every statement of one include at once. PARSE_TOKENS
+  "! does one statement, which is what the editor needs on a double-click;
+  "! whoever draws the whole unit needs all of them up front, or a call is
+  "! indistinguishable from ordinary code.
+  CLASS-METHODS parse_calls
+    IMPORTING
+      !i_program  TYPE program
+      !i_include  TYPE program
     CHANGING
       !cs_source  TYPE zif_ace_parse_data=>ts_parse_data .
 
@@ -1552,7 +1724,7 @@ private section.
       !I_PROGRAM type PROGRAM
     changing
       !CS_SOURCE type ZIF_ACE_PARSE_DATA=>TS_PARSE_DATA
-      !CT_CALLS type ZCL_ACE=>TT_CALLS .
+      !CT_CALLS type zif_ace_parse_data=>tt_calls .
 ENDCLASS.
 CLASS zcl_ace_parse_calls_line DEFINITION
   create public .
@@ -1621,7 +1793,7 @@ CLASS zcl_ace_parse_handlers DEFINITION
         i_include  TYPE program
       CHANGING
         cs_source  TYPE zif_ace_parse_data=>ts_parse_data
-        ct_calls   TYPE zcl_ace=>tt_calls.
+        ct_calls   TYPE zif_ace_parse_data=>tt_calls.
 
 ENDCLASS.
 CLASS zcl_ace_parse_params DEFINITION
@@ -1759,17 +1931,11 @@ public section.
   data MV_ALL_METHODS type BOOLEAN .
   data MV_DIRECTION type UI_FUNC .
 
-  " Maps a mermaid node id to the source unit it represents, so a click
-  " on the rendered block can open its source in a popup.
-  types:
-    BEGIN OF ts_node_map,
-      node_id TYPE string,
-      class   TYPE string,
-      event   TYPE string,
-      name    TYPE string,
-      include TYPE program,
-    END OF ts_node_map .
-  types tt_node_map TYPE STANDARD TABLE OF ts_node_map WITH KEY node_id .
+  " The drawing and its types moved to ZCL_ACE_FLOW, which has no window in
+  " it; these keep the old spelling for everything that reads them here.
+  types ts_node_map   TYPE zcl_ace_flow=>ts_node_map .
+  types tt_node_map   TYPE zcl_ace_flow=>tt_node_map .
+  types tt_flow_steps TYPE zcl_ace_flow=>tt_flow_steps .
   data MT_NODE_MAP type TT_NODE_MAP .
   data MV_CLICK_REGISTERED type ABAP_BOOL .
   " Off by default: a click on a node reuses the source window rather than
@@ -1825,20 +1991,6 @@ public section.
 
 protected section.
 private section.
-
-  methods FORMAT_NODE_LABEL
-    importing
-      !I_CODE   type STRING
-      !I_MAXLEN type i default 50
-    returning
-      value(RV_LABEL) type STRING .
-  " Strips CR/LF/TAB from a node label — such characters leak in from
-  " CRLF source tokens and break mermaid parsing inside a label string.
-  methods CLEAN_LABEL
-    importing
-      !I_TEXT type STRING
-    returning
-      value(RV_TEXT) type STRING .
 
 ENDCLASS.
 CLASS zcl_ace_rtti DEFINITION
@@ -2098,27 +2250,27 @@ public section.
       !I_CLASS     type STRING optional
       !I_STMT_IDX  type I optional
       !I_NO_STEPS  type ABAP_BOOL optional
-      !IO_DEBUGGER type ref to ZCL_ACE .
+      !IO_WALK type ref to ZIF_ACE_WALK .
   class-methods PARSE_CALL_FORM
     importing
       !I_CALL_NAME type STRING
       !I_PROGRAM   type PROGRAM
       !I_INCLUDE   type PROGRAM
       !I_STACK     type I
-      !IO_DEBUGGER type ref to ZCL_ACE .
+      !IO_WALK type ref to ZIF_ACE_WALK .
   class-methods PARSE_CLASS
     importing
-      !KEY         type ZCL_ACE=>TS_KWORD
+      !KEY         type zif_ace_parse_data=>ts_kword
       !I_INCLUDE   type PROGRAM
-      !I_CALL      type ZCL_ACE=>TS_CALLS
+      !I_CALL      type zif_ace_parse_data=>ts_calls
       !I_STACK     type I
-      !IO_DEBUGGER type ref to ZCL_ACE .
+      !IO_WALK type ref to ZIF_ACE_WALK .
   class-methods PARSE_SCREEN
     importing
-      !KEY         type ZCL_ACE=>TS_KWORD
+      !KEY         type zif_ace_parse_data=>ts_kword
       !I_STACK     type I
-      !I_CALL      type ZCL_ACE=>TS_CALLS
-      !IO_DEBUGGER type ref to ZCL_ACE .
+      !I_CALL      type zif_ace_parse_data=>ts_calls
+      !IO_WALK type ref to ZIF_ACE_WALK .
   class-methods CODE_EXECUTION_SCANNER
     importing
       !I_PROGRAM   type PROGRAM
@@ -2127,11 +2279,11 @@ public section.
       !I_EVTYPE    type STRING optional
       !I_CLASS     type STRING optional
       !I_STACK     type I optional
-      !IO_DEBUGGER type ref to ZCL_ACE .
+      !IO_WALK type ref to ZIF_ACE_WALK .
   class-methods COLLECT_ENHANCEMENTS
     importing
       !I_PROGRAM   type PROGRAM
-      !IO_DEBUGGER type ref to ZCL_ACE .
+      !IO_WALK type ref to ZIF_ACE_WALK .
   class-methods COLLECT_METHOD_ENHANCEMENTS
     importing
       !I_ENHNAME    type ENHNAME
@@ -2140,7 +2292,7 @@ public section.
       !I_CLASS      type STRING
       !I_METH_POS   type STRING
       !I_ID         type I
-      !IO_DEBUGGER  type ref to ZCL_ACE .
+      !io_walk  type ref to ZIF_ACE_WALK .
 protected section.
 private section.
 
@@ -2612,11 +2764,46 @@ protected section.
         i_root_key TYPE salv_de_node_key
         i_prog     TYPE prog.
 ENDCLASS.
+"! <p class="shorttext synchronized">Code-flow walk context, without a GUI</p>
+"! ZIF_ACE_WALK and nothing else. A caller with no SAP GUI - an ADT resource,
+"! a batch job - hands one of these to ZCL_ACE_SOURCE_PARSER and reads the
+"! step table back off it, instead of building a ZCL_ACE whose only purpose
+"! was to own those six fields.
+CLASS zcl_ace_walk DEFINITION
+  FINAL
+  CREATE PUBLIC .
+
+  PUBLIC SECTION.
+    INTERFACES zif_ace_walk .
+
+    ALIASES ms_sources   FOR zif_ace_walk~ms_sources .
+    ALIASES m_zcode      FOR zif_ace_walk~m_zcode .
+    ALIASES m_hist_depth FOR zif_ace_walk~m_hist_depth .
+    ALIASES mt_calls     FOR zif_ace_walk~mt_calls .
+    ALIASES mt_steps     FOR zif_ace_walk~mt_steps .
+    ALIASES m_step       FOR zif_ace_walk~m_step .
+
+    METHODS constructor .
+ENDCLASS.
 CLASS zcl_ace_window DEFINITION
   inheriting from ZCL_ACE_POPUP
   create public .
 
 public section.
+
+  " The six fields the code-flow walk works on. They are the interface's now,
+  " so ZCL_ACE_SOURCE_PARSER can be handed this window or a bare
+  " ZCL_ACE_WALK; the aliases keep every MO_WINDOW->MS_SOURCES in ACE
+  " spelled the way it always was. MT_STEPS and M_STEP came here from
+  " ZCL_ACE, which is where they used to live.
+  INTERFACES zif_ace_walk .
+
+  ALIASES ms_sources   FOR zif_ace_walk~ms_sources .
+  ALIASES m_zcode      FOR zif_ace_walk~m_zcode .
+  ALIASES m_hist_depth FOR zif_ace_walk~m_hist_depth .
+  ALIASES mt_calls     FOR zif_ace_walk~mt_calls .
+  ALIASES mt_steps     FOR zif_ace_walk~mt_steps .
+  ALIASES m_step       FOR zif_ace_walk~m_step .
 
   " --- aliases for types moved to ZIF_ACE_PARSE_DATA ---
   TYPES ts_event       TYPE zif_ace_parse_data=>ts_event.
@@ -2663,7 +2850,6 @@ public section.
 
   data M_HISTORY type X .
   data M_VARHIST type X .
-  data M_ZCODE type X .
   data M_PRG type TPDA_SCR_PRG_INFO .
   data M_DEBUG_BUTTON like SY-UCOMM .
 
@@ -2707,11 +2893,7 @@ public section.
   data MO_SALV_STACK type ref to CL_SALV_TABLE .
   data MT_WATCH type TT_WATCH .
   data MT_COVERAGE type TT_WATCH .
-  data:
-    mt_calls               TYPE TABLE OF ZCL_ACE=>TS_CALL .
-  data M_HIST_DEPTH type I value 19 .
   data MV_CALC_ONLY type BOOLEAN .
-  data MS_SOURCES type TS_SOURCE .
   data MS_SEL_CALL type ZCL_ACE=>TS_CALLS_LINE .
   types:
     BEGIN OF ts_code_context,
@@ -2726,7 +2908,14 @@ public section.
   methods CONSTRUCTOR
     importing
       !I_DEBUGGER        type ref to ZCL_ACE
-      !I_ADDITIONAL_NAME type STRING optional .
+      !I_ADDITIONAL_NAME type STRING optional
+      !I_HEADLESS        type ABAP_BOOL default ABAP_FALSE .
+  " The data half of SET_PROGRAM: parse the include, and walk its calls if
+  " nothing has walked them yet. It touches no control, so it runs where
+  " there is no SAP GUI at all - which is what an ADT resource needs.
+  methods PARSE_PROGRAM
+    importing
+      !I_INCLUDE type PROGRAM .
   methods ADD_TOOLBAR_BUTTONS .
   methods HND_TOOLBAR
     for event FUNCTION_SELECTED of CL_GUI_TOOLBAR
@@ -2881,6 +3070,12 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
       mo_viewer = i_debugger.
       m_history = m_varhist = m_zcode = '01'.
       m_hist_depth = 19.
+      " Everything above is state the parsers read and write; everything below
+      " is a control. Without a GUI session there is nothing to build them on,
+      " and the analysis has never needed them.
+      IF i_headless = abap_true.
+        RETURN.
+      ENDIF.
       mo_box = create( i_name = text i_width = 1300 i_hight = 350 ).
       SET HANDLER on_box_close FOR mo_box.
       " Outer splitter: fixed 28px toolbar row on top (absolute mode),
@@ -3095,22 +3290,9 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     " it for the whole unit up front: without it a call is indistinguishable
     " from ordinary code, so it is neither coloured nor kept out of the
     " "N operations" nodes.
-    READ TABLE ms_sources-tt_calls_line WITH KEY include = m_prg-include INTO DATA(ls_ctx).
-    LOOP AT ms_sources-tt_progs INTO DATA(ls_pre) WHERE include = m_prg-include.
-      LOOP AT ls_pre-t_keywords INTO DATA(ls_prekw) WHERE calls_parsed = abap_false.
-        zcl_ace_parser=>parse_tokens(
-          EXPORTING
-            i_program  = CONV #( COND string( WHEN ls_prekw-program IS NOT INITIAL
-                                              THEN ls_prekw-program ELSE m_prg-program ) )
-            i_include  = CONV #( ls_prekw-include )
-            i_stmt_idx = ls_prekw-index
-            i_class    = ls_ctx-class
-            i_evtype   = ls_ctx-eventtype
-            i_ev_name  = ls_ctx-eventname
-          CHANGING
-            cs_source  = ms_sources ).
-      ENDLOOP.
-    ENDLOOP.
+    zcl_ace_parser=>parse_calls( EXPORTING i_program = m_prg-program
+                                           i_include = m_prg-include
+                                 CHANGING  cs_source = ms_sources ).
   ENDMETHOD.
   METHOD build_scheme_string.
     " Single source of the control-structure picture — used by the Scheme
@@ -3318,7 +3500,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
         apply_depth( ).
 
       WHEN 'CALLS'.
-        CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+        CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
         apply_depth( ).
         IF mo_mermaid IS INITIAL OR mo_mermaid->mo_box IS INITIAL.
           mo_mermaid = NEW zcl_ace_mermaid( io_debugger = mo_viewer i_type = 'CALLS' ).
@@ -3329,7 +3511,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
         ENDIF.
 
       WHEN 'CMAP'.
-        CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+        CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
         apply_depth( ).
         IF mo_mermaid IS INITIAL OR mo_mermaid->mo_box IS INITIAL.
           mo_mermaid = NEW zcl_ace_mermaid( io_debugger = mo_viewer i_type = 'CMAP' ).
@@ -3340,7 +3522,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
         ENDIF.
 
       WHEN 'CODEMIX'.
-        CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+        CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
         apply_depth( ).
         mo_viewer->get_code_mix( i_calc_path = mv_calc_only ).
         mo_viewer->mo_window->show_stack( ).
@@ -3354,14 +3536,14 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
                                     ELSE 'Show All Steps' ) ).
         " Re-run current view with new filter if Code Flow is active
         IF mo_viewer->mo_window->m_prg-include = 'Code_Flow_Mix'.
-          CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+          CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
           apply_depth( ).
           mo_viewer->get_code_mix( i_calc_path = mv_calc_only ).
           mo_viewer->mo_window->show_stack( ).
         ENDIF.
 
       WHEN 'HANDLERS'.
-        CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+        CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
 
         LOOP AT mo_viewer->mo_window->ms_sources-tt_handler_map INTO DATA(ls_hm).
           CHECK ls_hm-hdl_method IS NOT INITIAL.
@@ -3376,15 +3558,15 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
             INTO DATA(ls_call_hdl)
             WITH KEY class = lv_hdl_class eventtype = 'METHOD' eventname = ls_hm-hdl_method.
           CHECK sy-subrc = 0.
-          ADD 1 TO mo_viewer->m_step.
+          ADD 1 TO m_step.
           APPEND VALUE zcl_ace=>t_step_counter(
-            step       = mo_viewer->m_step
+            step       = m_step
             stacklevel = 1
             eventtype  = 'EVENT'
             eventname  = |EVENT:{ ls_hm-event_name }|
             program    = ls_call_hdl-program
             include    = ls_call_hdl-include
-          ) TO mo_viewer->mt_steps.
+          ) TO mt_steps.
           zcl_ace_source_parser=>parse_call(
             EXPORTING
               i_index     = ls_call_hdl-index
@@ -3394,10 +3576,10 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
               i_program   = CONV #( ls_call_hdl-program )
               i_include   = CONV #( ls_call_hdl-include )
               i_stack     = 1
-              io_debugger = mo_viewer ).
+              io_walk = me ).
         ENDLOOP.
 
-        IF mo_viewer->mt_steps IS INITIAL.
+        IF mt_steps IS INITIAL.
           MESSAGE 'No event handlers found. Run CodeMix first to parse the source.' TYPE 'I'.
           RETURN.
         ENDIF.
@@ -3408,11 +3590,11 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
 
       WHEN 'CODE'.
         m_zcode = m_zcode BIT-XOR c_mask.
-        CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+        CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
         DATA(ls_ctx_code) = mo_viewer->mo_window->ms_code_context.
         zcl_ace_source_parser=>code_execution_scanner(
           i_program = mo_viewer->mo_window->m_prg-program
-          i_include = mo_viewer->mo_window->m_prg-program io_debugger = mo_viewer
+          i_include = mo_viewer->mo_window->m_prg-program io_walk = me
           i_evname = ls_ctx_code-evname i_evtype = ls_ctx_code-evtype i_class = ls_ctx_code-class ).
         IF m_zcode IS INITIAL.
           mo_toolbar->set_button_info( EXPORTING fcode = 'CODE' text = 'Z & Standard' ).
@@ -3479,7 +3661,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
         CALL FUNCTION 'CALL_BROWSER' EXPORTING url = l_url.
 
       WHEN 'STEPS'.
-        zcl_ace_table_viewer=>open_int_table( i_name = 'Steps' it_tab = mo_viewer->mt_steps io_window = mo_viewer->mo_window ).
+        zcl_ace_table_viewer=>open_int_table( i_name = 'Steps' it_tab = mt_steps io_window = mo_viewer->mo_window ).
 
       WHEN 'WHOLE_CLASS'.
         DATA: lt_whole_class  TYPE sci_include,
@@ -3987,6 +4169,22 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     CONDENSE lv_str NO-GAPS.
     MESSAGE |parse_tokens: { lv_str } sec| TYPE 'I'.
   ENDMETHOD.
+  METHOD parse_program.
+
+    DATA lv_ts1 TYPE timestampl.
+    IF mo_viewer->mv_show_parse_time = abap_true. GET TIME STAMP FIELD lv_ts1. ENDIF.
+    ZCL_ACE_PARSER=>parse(
+      EXPORTING i_program = i_include i_include = i_include
+      CHANGING cs_source = mo_viewer->mo_window->ms_sources ).
+    IF mo_viewer->mv_show_parse_time = abap_true. show_parse_time( lv_ts1 ). ENDIF.
+    IF m_step IS INITIAL.
+      DATA(ls_ctx) = ms_code_context.
+      zcl_ace_source_parser=>code_execution_scanner(
+        i_program = i_include i_include = i_include io_walk = me
+        i_evtype = ls_ctx-evtype i_evname = ls_ctx-evname i_class = ls_ctx-class ).
+    ENDIF.
+
+  ENDMETHOD.
   METHOD set_program.
     IF i_include = 'VIRTUAL'.
       LOOP AT ms_sources-tt_progs ASSIGNING FIELD-SYMBOL(<sp_virt>).
@@ -4000,18 +4198,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
       ENDIF.
       RETURN.
     ENDIF.
-    DATA lv_ts1 TYPE timestampl.
-    IF mo_viewer->mv_show_parse_time = abap_true. GET TIME STAMP FIELD lv_ts1. ENDIF.
-    ZCL_ACE_PARSER=>parse(
-      EXPORTING i_program = i_include i_include = i_include
-      CHANGING cs_source = mo_viewer->mo_window->ms_sources ).
-    IF mo_viewer->mv_show_parse_time = abap_true. show_parse_time( lv_ts1 ). ENDIF.
-    IF mo_viewer->m_step IS INITIAL.
-      DATA(ls_ctx) = ms_code_context.
-      zcl_ace_source_parser=>code_execution_scanner(
-        i_program = i_include i_include = i_include io_debugger = mo_viewer
-        i_evtype = ls_ctx-evtype i_evname = ls_ctx-evname i_class = ls_ctx-class ).
-    ENDIF.
+    parse_program( i_include ).
     LOOP AT ms_sources-tt_progs ASSIGNING FIELD-SYMBOL(<sp_prog>).
       CLEAR <sp_prog>-selected.
     ENDLOOP.
@@ -4113,7 +4300,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
   METHOD show_coverage.
     DATA: split TYPE TABLE OF string.
     CLEAR: mt_watch, mt_coverage.
-    LOOP AT mo_viewer->mt_steps INTO DATA(step).
+    LOOP AT mt_steps INTO DATA(step).
       READ TABLE mt_stack WITH KEY include = step-include TRANSPORTING NO FIELDS.
       IF sy-subrc <> 0.
         APPEND INITIAL LINE TO mt_stack ASSIGNING FIELD-SYMBOL(<stack>).
@@ -4176,7 +4363,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     SORT mt_coverage. DELETE ADJACENT DUPLICATES FROM mt_coverage.
   ENDMETHOD.
   METHOD apply_depth.
-    CLEAR: mo_viewer->mt_steps, mo_viewer->m_step,
+    CLEAR: mt_steps, m_step,
            mo_viewer->mo_window->mt_stack, mo_viewer->mo_window->mt_calls.
     READ TABLE mo_viewer->mo_window->ms_sources-tt_progs
       WITH KEY selected = abap_true INTO DATA(source).
@@ -4185,13 +4372,13 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
         WHERE include <> 'Code_Flow_Mix' AND include <> 'VIRTUAL'. EXIT.
       ENDLOOP.
     ENDIF.
-    CLEAR: mo_viewer->mt_steps, mo_viewer->m_step,
+    CLEAR: mt_steps, m_step,
            mo_viewer->mo_window->mt_stack, mo_viewer->mo_window->mt_calls.
             DATA(ls_ctx) = mo_viewer->mo_window->ms_code_context.
         IF ls_ctx-evtype = 'EVENT'."IS NOT INITIAL.
           zcl_ace_source_parser=>code_execution_scanner(
             i_program = mo_viewer->mo_window->m_prg-program
-            i_include = source-include io_debugger = mo_viewer
+            i_include = source-include io_walk = me
             i_evtype = ls_ctx-evtype
             i_evname = ls_ctx-evname ).
 
@@ -4200,12 +4387,12 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
           zcl_ace_source_parser=>parse_call(
             i_index = ls_sc-index i_e_name = ls_ctx-evname i_e_type = ls_ctx-evtype
             i_class = ls_ctx-class i_program = CONV #( ls_sc-program )
-            i_include = CONV #( ls_sc-include ) i_stack = 0 io_debugger = mo_viewer ).
+            i_include = CONV #( ls_sc-include ) i_stack = 0 io_walk = me ).
 
         ELSE.
           zcl_ace_source_parser=>code_execution_scanner(
             i_program = mo_viewer->mo_window->m_prg-program
-            i_include = source-include io_debugger = mo_viewer ).
+            i_include = source-include io_walk = me ).
         ENDIF.
 
 *    DATA(ls_ctx) = mo_viewer->mo_window->ms_code_context.
@@ -4214,19 +4401,19 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
 *          zcl_ace_source_parser=>parse_call(
 *            i_index = ls_sc-index i_e_name = ls_ctx-evname i_e_type = ls_ctx-evtype
 *            i_class = ls_ctx-class i_program = CONV #( ls_sc-program )
-*            i_include = CONV #( ls_sc-include ) i_stack = 0 io_debugger = mo_viewer ).
+*            i_include = CONV #( ls_sc-include ) i_stack = 0 io_walk = me ).
 *
 *        ELSE.
 *          IF ls_ctx-evtype <> 'EVENT'.
 *            zcl_ace_source_parser=>code_execution_scanner(
 *              i_program = mo_viewer->mo_window->m_prg-program
-*              i_include = mo_viewer->mo_window->m_prg-program io_debugger = mo_viewer
+*              i_include = mo_viewer->mo_window->m_prg-program io_walk = me
 *              i_evtype = ls_ctx-evtype
 *              i_evname = ls_ctx-evname ).
 *          ELSE.
 *            zcl_ace_source_parser=>code_execution_scanner(
 *              i_program = mo_viewer->mo_window->m_prg-program
-*              i_include = mo_viewer->mo_window->m_prg-program io_debugger = mo_viewer ).
+*              i_include = mo_viewer->mo_window->m_prg-program io_walk = me ).
 *          ENDIF.
 *        ENDIF.
     mo_viewer->mo_window->show_coverage( ).
@@ -4437,6 +4624,19 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
       MESSAGE |Cannot open { lv_obj_type } { lv_obj_name } (rc={ sy-subrc })| TYPE 'S' DISPLAY LIKE 'E'.
     ENDIF.
   ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_ace_walk IMPLEMENTATION.
+
+  METHOD constructor.
+    " The same two values ZCL_ACE_WINDOW's constructor sets. A walk that
+    " starts with M_ZCODE cleared descends into SAP's own code, and no caller
+    " has asked for that - so it is set here rather than left to the caller
+    " to remember.
+    m_hist_depth = zif_ace_walk~c_hist_depth.
+    m_zcode      = zif_ace_walk~c_only_z.
+  ENDMETHOD.
+
 ENDCLASS.
 
 CLASS ZCL_ACE_TREE_BUILDER IMPLEMENTATION.
@@ -4822,7 +5022,7 @@ CLASS ZCL_ACE_TREE_BUILDER IMPLEMENTATION.
             i_include   = subs-include
             i_stack     = 0
             i_no_steps  = abap_true
-            io_debugger = mo_window->mo_viewer ).
+            io_walk = mo_window ).
         ENDIF.
       ENDIF.
       DATA(lv_var_cnt) = 0.
@@ -4870,7 +5070,7 @@ CLASS ZCL_ACE_TREE_BUILDER IMPLEMENTATION.
     LOOP AT mo_window->ms_sources-tt_progs INTO DATA(prog_enh)
       WHERE program = mo_window->m_prg-program.
       IF prog_enh-enh_collected = abap_false.
-        zcl_ace_source_parser=>collect_enhancements( i_program = prog_enh-include io_debugger = mo_window->mo_viewer ).
+        zcl_ace_source_parser=>collect_enhancements( i_program = prog_enh-include io_walk = mo_window ).
       ENDIF.
       READ TABLE mo_window->ms_sources-tt_progs WITH KEY include = prog_enh-include INTO prog_enh.
       LOOP AT prog_enh-tt_enh_blocks INTO DATA(enh_blk).
@@ -4902,7 +5102,7 @@ CLASS ZCL_ACE_TREE_BUILDER IMPLEMENTATION.
   ENDMETHOD.
   METHOD show_tree_events.
     DATA lv_events_rel TYPE salv_de_node_key.
-    READ TABLE mo_window->mo_viewer->mt_steps INDEX 1 INTO DATA(first_step).
+    READ TABLE mo_window->mt_steps INDEX 1 INTO DATA(first_step).
     " Code Flow start line applies to reports only, never to class pools
     DATA(lv_main_str) = CONV string( mo_window->m_prg-program ).
     DATA(lv_is_pool)  = xsdbool( strlen( lv_main_str ) >= 32
@@ -7756,7 +7956,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
   METHOD code_execution_scanner.
 
     DATA: max       TYPE i,
-          call_line TYPE zcl_ace=>ts_calls_line,
+          call_line TYPE zif_ace_parse_data=>ts_calls_line,
           program   TYPE program,
           include   TYPE program,
           prefix    TYPE string,
@@ -7765,15 +7965,15 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
           statement TYPE i,
           prog      TYPE zif_ace_parse_data=>ts_prog.
 
-    SORT io_debugger->mo_window->ms_sources-tt_calls_line.
+    SORT io_walk->ms_sources-tt_calls_line.
     stack = i_stack + 1.
-    CHECK stack <= io_debugger->mo_window->m_hist_depth.
+    CHECK stack <= io_walk->m_hist_depth.
 
     zcl_ace_parser=>parse(
       EXPORTING i_program = i_program i_include = i_include i_run = 1
-      CHANGING  cs_source = io_debugger->mo_window->ms_sources ).
+      CHANGING  cs_source = io_walk->ms_sources ).
 
-    READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+    READ TABLE io_walk->ms_sources-tt_progs
       WITH KEY include = i_include ASSIGNING FIELD-SYMBOL(<prog>).
     IF sy-subrc <> 0. RETURN. ENDIF.
 
@@ -7784,14 +7984,14 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
     IF i_evname IS NOT INITIAL AND i_evtype = 'EVENT'.
 
       " Locate the event in t_events by name
-      READ TABLE io_debugger->mo_window->ms_sources-t_events
+      READ TABLE io_walk->ms_sources-t_events
         WITH KEY program = i_program name = i_evname
         INTO DATA(ls_sel_event).
       IF sy-subrc <> 0.
         " Try matching by stmnt_type / stmnt_from via structures
         LOOP AT <prog>-scan->structures INTO DATA(str_ev)
           WHERE type = 'E' AND ( stmnt_type = '1' OR stmnt_type = '2' OR stmnt_type = '3' ).
-          READ TABLE io_debugger->mo_window->ms_sources-t_events
+          READ TABLE io_walk->ms_sources-t_events
             WITH KEY program = i_program stmnt_type = str_ev-stmnt_type stmnt_from = str_ev-stmnt_from
             INTO ls_sel_event.
           IF sy-subrc = 0 AND ls_sel_event-name = i_evname. EXIT. ENDIF.
@@ -7838,10 +8038,10 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
     LOOP AT structures INTO str.
 
       IF str-type = 'E'.
-        READ TABLE io_debugger->mo_window->ms_sources-t_events
+        READ TABLE io_walk->ms_sources-t_events
           WITH KEY program = i_program stmnt_type = str-stmnt_type stmnt_from = str-stmnt_from
           ASSIGNING FIELD-SYMBOL(<event>).
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+        READ TABLE io_walk->ms_sources-tt_progs
           WITH KEY include = <event>-include INTO prog.
         READ TABLE prog-scan->statements INDEX <event>-stmnt_from INTO DATA(command).
         READ TABLE prog-scan->levels INDEX command-level INTO DATA(level).
@@ -7860,7 +8060,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
       IF key IS NOT INITIAL.
         zcl_ace_parser=>parse(
           EXPORTING i_program = CONV #( key-program ) i_include = CONV #( key-include ) i_run = 1
-          CHANGING  cs_source = io_debugger->mo_window->ms_sources ).
+          CHANGING  cs_source = io_walk->ms_sources ).
       ENDIF.
 
       WHILE statement <= str-stmnt_to.
@@ -7872,14 +8072,14 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         OR key-name IS INITIAL OR sy-subrc <> 0 OR key-sub IS NOT INITIAL.
           ADD 1 TO statement. CONTINUE.
         ENDIF.
-        ADD 1 TO io_debugger->m_step.
+        ADD 1 TO io_walk->m_step.
 
-        READ TABLE io_debugger->mt_steps
+        READ TABLE io_walk->mt_steps
           WITH KEY line = key-line program = i_program include = key-include
           TRANSPORTING NO FIELDS.
         IF sy-subrc <> 0.
-          APPEND INITIAL LINE TO io_debugger->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
-          <step>-step = io_debugger->m_step. <step>-line = key-line.
+          APPEND INITIAL LINE TO io_walk->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
+          <step>-step = io_walk->m_step. <step>-line = key-line.
           IF i_evtype IS INITIAL. <step>-eventtype = 'EVENT'. <step>-eventname = event.
           ELSE. <step>-eventtype = i_evtype. <step>-eventname = i_evname. ENDIF.
           <step>-stacklevel = stack. <step>-program = i_program. <step>-include = key-include.
@@ -7897,9 +8097,9 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
               i_evtype   = i_evtype
               i_ev_name  = i_evname
             CHANGING
-              cs_source  = io_debugger->mo_window->ms_sources ).
+              cs_source  = io_walk->ms_sources ).
           " Re-read key — calls_parsed is now true and tt_calls is filled
-          READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+          READ TABLE io_walk->ms_sources-tt_progs
             WITH KEY include = key-include INTO prog.
           READ TABLE prog-t_keywords WITH KEY index = statement INTO key.
         ENDIF.
@@ -7910,26 +8110,26 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
             IF call-event = 'FORM'.
               parse_call_form(
                 i_call_name = call-name i_program = CONV #( call_line-program )
-                i_include   = CONV #( call_line-include ) i_stack = stack io_debugger = io_debugger ).
+                i_include   = CONV #( call_line-include ) i_stack = stack io_walk = io_walk ).
 
             ELSEIF call-event = 'FUNCTION'.
               DATA func TYPE rs38l_fnam.
               func = call-name.
-              IF io_debugger->mo_window->m_zcode IS INITIAL OR is_custom_code( func ).
+              IF io_walk->m_zcode IS INITIAL OR is_custom_code( func ).
                 CALL FUNCTION 'FUNCTION_INCLUDE_INFO'
                   CHANGING funcname = func include = include
                   EXCEPTIONS function_not_exists = 1 include_not_exists = 2
                              group_not_exists = 3 no_selections = 4 no_function_include = 5 OTHERS = 6.
                 code_execution_scanner( i_program = include i_include = include i_stack = stack
-                  i_evtype = call-event i_evname = call-name io_debugger = io_debugger ).
+                  i_evtype = call-event i_evname = call-name io_walk = io_walk ).
               ENDIF.
 
             ELSEIF call-event = 'METHOD'.
               parse_class( i_include = i_include i_call = call i_stack = stack
-                           io_debugger = io_debugger key = key ).
+                           io_walk = io_walk key = key ).
 
             ELSEIF call-event = 'SCREEN'.
-              parse_screen( i_stack = stack i_call = call io_debugger = io_debugger key = key ).
+              parse_screen( i_stack = stack i_call = call io_walk = io_walk key = key ).
             ENDIF.
           ENDIF.
         ENDLOOP.
@@ -7964,7 +8164,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
       ENDIF.
 
       DATA(lv_prog_enh_tabix) = 0.
-      READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+      READ TABLE io_walk->ms_sources-tt_progs
         WITH KEY include = i_program
         ASSIGNING FIELD-SYMBOL(<prog_enh>).
       IF sy-subrc = 0.
@@ -8024,10 +8224,10 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
             collect_method_enhancements(
               EXPORTING i_enhname = CONV #( ls_enh-enhname ) i_enhinclude = CONV #( ls_enh-enhinclude )
                         i_method = lv_method_name i_class = lv_class_name i_meth_pos = 'OVERWRITE'
-                        i_id = CONV #( ls_enh-id ) io_debugger = io_debugger ).
-            READ TABLE io_debugger->mo_window->ms_sources-tt_progs TRANSPORTING NO FIELDS
+                        i_id = CONV #( ls_enh-id ) io_walk = io_walk ).
+            READ TABLE io_walk->ms_sources-tt_progs TRANSPORTING NO FIELDS
               WITH KEY program = lv_class_name.
-            LOOP AT io_debugger->mo_window->ms_sources-tt_progs INTO DATA(ls_prog_ow).
+            LOOP AT io_walk->ms_sources-tt_progs INTO DATA(ls_prog_ow).
               READ TABLE ls_prog_ow-tt_enh_blocks TRANSPORTING NO FIELDS
                 WITH KEY ev_name = lv_method_name position = 'OVERWRITE'.
               IF sy-subrc = 0. lv_has_overwrite = abap_true. EXIT. ENDIF.
@@ -8037,30 +8237,30 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
             collect_method_enhancements(
               EXPORTING i_enhname = CONV #( ls_enh-enhname ) i_enhinclude = CONV #( ls_enh-enhinclude )
                         i_method = lv_method_name i_class = lv_class_name i_meth_pos = lv_meth_pos
-                        i_id = CONV #( ls_enh-id ) io_debugger = io_debugger ).
+                        i_id = CONV #( ls_enh-id ) io_walk = io_walk ).
           ENDIF.
 
         ELSE.
           FIND FIRST OCCURRENCE OF REGEX '\\FO:([^\\]+)' IN lv_full SUBMATCHES form_name.
           FIND FIRST OCCURRENCE OF REGEX '\\SE:([^\\]+)' IN lv_full SUBMATCHES position.
           CHECK form_name IS NOT INITIAL AND position IS NOT INITIAL.
-          READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+          READ TABLE io_walk->ms_sources-tt_progs
             WITH KEY include = ls_enh-enhinclude TRANSPORTING NO FIELDS.
           IF sy-subrc <> 0.
             ZCL_ACE_PARSER=>parse( EXPORTING i_program = CONV #( ls_enh-enhinclude )
-              i_include = CONV #( ls_enh-enhinclude ) CHANGING cs_source = io_debugger->mo_window->ms_sources ).
+              i_include = CONV #( ls_enh-enhinclude ) CHANGING cs_source = io_walk->ms_sources ).
           ENDIF.
 
-          READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+          READ TABLE io_walk->ms_sources-tt_calls_line
             WITH KEY eventtype = 'FORM' eventname = form_name INTO DATA(ls_call_line).
           CHECK sy-subrc = 0.
 
-          READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+          READ TABLE io_walk->ms_sources-tt_progs
             WITH KEY include = ls_call_line-include ASSIGNING FIELD-SYMBOL(<prog>).
           CHECK sy-subrc = 0.
 
           DATA(lv_form_tabix) = 0.
-          DATA ls_kw_form TYPE ZCL_ACE=>ts_kword.
+          DATA ls_kw_form TYPE zif_ace_parse_data=>ts_kword.
           LOOP AT <prog>-t_keywords INTO ls_kw_form.
             IF ls_kw_form-name = 'FORM' AND ls_kw_form-index = ls_call_line-index.
               lv_form_tabix = sy-tabix. EXIT.
@@ -8071,11 +8271,11 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
             index = ls_kw_form-index INTO DATA(ls_vkw_form).
           IF sy-subrc = 0. ls_kw_form-v_line = ls_vkw_form-v_line. ENDIF.
 
-          READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+          READ TABLE io_walk->ms_sources-tt_progs
             WITH KEY include = ls_enh-enhinclude INTO DATA(ls_enh_prog).
           CHECK sy-subrc = 0.
 
-          DATA lt_enh_kw TYPE zcl_ace=>tt_kword.
+          DATA lt_enh_kw TYPE zif_ace_parse_data=>tt_kword.
           DATA lv_in_block TYPE boolean.
           CLEAR: lt_enh_kw, lv_in_block.
           LOOP AT ls_enh_prog-t_keywords INTO DATA(ls_kw).
@@ -8095,7 +8295,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
           ENDLOOP.
           CHECK lt_enh_kw IS NOT INITIAL.
 
-          DATA ls_kw_end TYPE ZCL_ACE=>ts_kword.
+          DATA ls_kw_end TYPE zif_ace_parse_data=>ts_kword.
           CLEAR ls_kw_end.
           IF position = 'BEGIN'.
             tabix = lv_form_tabix + 1.
@@ -8192,7 +8392,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
       ENDLOOP.
 
       IF lv_prog_enh_tabix > 0.
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+        READ TABLE io_walk->ms_sources-tt_progs
           INDEX lv_prog_enh_tabix ASSIGNING <prog_enh>.
         IF sy-subrc = 0. <prog_enh>-enh_collected = abap_true. ENDIF.
       ENDIF.
@@ -8210,13 +8410,13 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         WHEN i_meth_pos = 'OVERWRITE' THEN 'IOW_' ).
       DATA(lv_impl_method) = lv_impl_prefix && lv_enhname_trimmed && '~' && i_method.
 
-      READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+      READ TABLE io_walk->ms_sources-tt_progs
         WITH KEY include = lv_eimp_include TRANSPORTING NO FIELDS.
       IF sy-subrc <> 0.
         ZCL_ACE_PARSER=>parse( EXPORTING i_program = lv_eimp_include i_include = lv_eimp_include
-          CHANGING cs_source = io_debugger->mo_window->ms_sources ).
+          CHANGING cs_source = io_walk->ms_sources ).
       ENDIF.
-      READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+      READ TABLE io_walk->ms_sources-tt_progs
         WITH KEY include = lv_eimp_include INTO DATA(ls_eimp_prog).
       CHECK sy-subrc = 0.
 
@@ -8227,27 +8427,27 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         WHERE master = @lv_class_prog AND include LIKE @lv_cm_pattern
         INTO TABLE @DATA(lt_cm_includes).
       LOOP AT lt_cm_includes INTO DATA(ls_cm).
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+        READ TABLE io_walk->ms_sources-tt_progs
           WITH KEY include = ls_cm-include TRANSPORTING NO FIELDS.
         IF sy-subrc <> 0.
           ZCL_ACE_PARSER=>parse( EXPORTING i_program = ls_cm-include i_include = ls_cm-include
-            CHANGING cs_source = io_debugger->mo_window->ms_sources ).
+            CHANGING cs_source = io_walk->ms_sources ).
         ENDIF.
       ENDLOOP.
 
-      DATA ls_call_line_m TYPE ZCL_ACE=>ts_calls_line.
-      LOOP AT io_debugger->mo_window->ms_sources-tt_calls_line INTO ls_call_line_m
+      DATA ls_call_line_m TYPE zif_ace_parse_data=>ts_calls_line.
+      LOOP AT io_walk->ms_sources-tt_calls_line INTO ls_call_line_m
         WHERE eventtype = 'METHOD' AND eventname = i_method AND class = i_class.
         EXIT.
       ENDLOOP.
       CHECK sy-subrc = 0.
 
-      READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+      READ TABLE io_walk->ms_sources-tt_progs
         WITH KEY include = ls_call_line_m-include ASSIGNING FIELD-SYMBOL(<prog_m>).
       CHECK sy-subrc = 0.
 
       DATA(lv_meth_tabix) = 0.
-      DATA ls_kw_meth TYPE ZCL_ACE=>ts_kword.
+      DATA ls_kw_meth TYPE zif_ace_parse_data=>ts_kword.
       LOOP AT <prog_m>-t_keywords INTO ls_kw_meth.
         IF ls_kw_meth-name = 'METHOD' AND ls_kw_meth-index = ls_call_line_m-index.
           lv_meth_tabix = sy-tabix. EXIT.
@@ -8255,7 +8455,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
       ENDLOOP.
       CHECK lv_meth_tabix > 0.
 
-      DATA lt_enh_kw TYPE zcl_ace=>tt_kword.
+      DATA lt_enh_kw TYPE zif_ace_parse_data=>tt_kword.
       DATA lv_in_block TYPE boolean.
       LOOP AT ls_eimp_prog-t_keywords INTO DATA(ls_kw).
         IF ls_kw-name = 'METHOD'.
@@ -8275,7 +8475,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
       CHECK lt_enh_kw IS NOT INITIAL.
 
       DATA(lv_ins_tabix) = lv_meth_tabix + 1.
-      DATA ls_kw_end TYPE ZCL_ACE=>ts_kword.
+      DATA ls_kw_end TYPE zif_ace_parse_data=>ts_kword.
       IF i_meth_pos = 'END' OR i_meth_pos = 'OVERWRITE'.
         LOOP AT <prog_m>-t_keywords INTO ls_kw_end FROM lv_ins_tabix.
           IF ls_kw_end-name = 'ENDMETHOD'. lv_ins_tabix = sy-tabix + 1. EXIT. ENDIF.
@@ -8315,20 +8515,20 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
           program   TYPE program.
 
     stack = i_stack + 1.
-    CHECK stack <= io_debugger->mo_window->m_hist_depth.
+    CHECK stack <= io_walk->m_hist_depth.
 
-    READ TABLE io_debugger->mt_steps
+    READ TABLE io_walk->mt_steps
       WITH KEY program = i_include eventname = i_e_name eventtype = i_e_type class = i_class
       TRANSPORTING NO FIELDS.
     IF sy-subrc = 0. RETURN. ENDIF.
 
-    READ TABLE io_debugger->mo_window->mt_calls
+    READ TABLE io_walk->mt_calls
       WITH KEY include = i_include ev_name = i_e_name class = i_class
       TRANSPORTING NO FIELDS.
     IF sy-subrc = 0.
       EXIT.
     ELSE.
-      APPEND INITIAL LINE TO io_debugger->mo_window->mt_calls ASSIGNING FIELD-SYMBOL(<method_call>).
+      APPEND INITIAL LINE TO io_walk->mt_calls ASSIGNING FIELD-SYMBOL(<method_call>).
       <method_call>-include = i_include.
       <method_call>-ev_name = i_e_name.
       <method_call>-class   = i_class.
@@ -8338,7 +8538,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
           meth_includes TYPE seop_methods_w_include.
     cl_key = i_class.
 
-    READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+    READ TABLE io_walk->ms_sources-tt_calls_line
       WITH KEY class = i_class TRANSPORTING NO FIELDS.
     IF sy-subrc = 0.
       statement = i_index.
@@ -8355,22 +8555,22 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
     ENDIF.
 
     IF i_include IS NOT INITIAL.
-      READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+      READ TABLE io_walk->ms_sources-tt_progs
         WITH KEY include = i_include INTO DATA(prog).
       IF sy-subrc <> 0.
         zcl_ace_parser=>parse(
           EXPORTING i_program = i_program i_include = i_include
-          CHANGING  cs_source = io_debugger->mo_window->ms_sources ).
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs WITH KEY include = i_include INTO prog.
+          CHANGING  cs_source = io_walk->ms_sources ).
+        READ TABLE io_walk->ms_sources-tt_progs WITH KEY include = i_include INTO prog.
       ENDIF.
     ELSE.
-      READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+      READ TABLE io_walk->ms_sources-tt_progs
         WITH KEY include = i_program INTO prog.
       IF sy-subrc <> 0.
         zcl_ace_parser=>parse(
           EXPORTING i_program = i_program i_include = i_program
-          CHANGING  cs_source = io_debugger->mo_window->ms_sources ).
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs WITH KEY include = i_include INTO prog.
+          CHANGING  cs_source = io_walk->ms_sources ).
+        READ TABLE io_walk->ms_sources-tt_progs WITH KEY include = i_include INTO prog.
       ENDIF.
     ENDIF.
 
@@ -8392,9 +8592,9 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
             i_evtype   = i_e_type
             i_ev_name  = i_e_name
           CHANGING
-            cs_source  = io_debugger->mo_window->ms_sources ).
+            cs_source  = io_walk->ms_sources ).
         " Re-read key — calls_parsed is now true and tt_calls is filled
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+        READ TABLE io_walk->ms_sources-tt_progs
           WITH KEY include = key-include INTO prog.
         READ TABLE prog-t_keywords WITH KEY index = statement INTO key.
       ENDIF.
@@ -8403,13 +8603,13 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         ADD 1 TO statement. CONTINUE.
       ENDIF.
 
-      READ TABLE io_debugger->mt_steps
+      READ TABLE io_walk->mt_steps
         WITH KEY line = key-line program = i_program include = key-include
         TRANSPORTING NO FIELDS.
       IF sy-subrc <> 0 AND i_no_steps IS INITIAL.
-        ADD 1 TO io_debugger->m_step.
-        APPEND INITIAL LINE TO io_debugger->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
-        <step>-step       = io_debugger->m_step.
+        ADD 1 TO io_walk->m_step.
+        APPEND INITIAL LINE TO io_walk->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
+        <step>-step       = io_walk->m_step.
         <step>-line       = key-line.
         <step>-eventname  = i_e_name.
         <step>-eventtype  = i_e_type.
@@ -8423,19 +8623,19 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         IF call-name IS NOT INITIAL AND NOT ( call-event = 'METHOD' AND call-class IS INITIAL ).
           IF call-event = 'FORM'.
             parse_call_form( i_call_name = call-name i_program = i_include
-              i_include = i_include i_stack = stack io_debugger = io_debugger ).
+              i_include = i_include i_stack = stack io_walk = io_walk ).
 
           ELSEIF call-event = 'FUNCTION'.
             DATA func TYPE rs38l_fnam.
             func = call-name.
             REPLACE ALL OCCURRENCES OF '''' IN func WITH ''.
-            IF io_debugger->mo_window->m_zcode IS INITIAL OR is_custom_code( func ).
+            IF io_walk->m_zcode IS INITIAL OR is_custom_code( func ).
               CALL FUNCTION 'FUNCTION_INCLUDE_INFO'
                 CHANGING funcname = func include = include
                 EXCEPTIONS function_not_exists = 1 include_not_exists = 2
                            group_not_exists = 3 no_selections = 4 no_function_include = 5 OTHERS = 6.
               code_execution_scanner( i_program = include i_include = include i_stack = stack
-                i_evtype = call-event i_evname = call-name io_debugger = io_debugger ).
+                i_evtype = call-event i_evname = call-name io_walk = io_walk ).
             ENDIF.
 
           ELSEIF call-event = 'METHOD'.
@@ -8443,10 +8643,10 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
             IF i_include IS INITIAL. include = i_program. ELSE. include = i_include. ENDIF.
             IF call-class = 'ME' OR call-class IS INITIAL. call-class = i_class. ENDIF.
             parse_class( i_include = include i_call = call i_stack = stack
-                         io_debugger = io_debugger key = key ).
+                         io_walk = io_walk key = key ).
 
           ELSEIF call-event = 'SCREEN'.
-            parse_screen( i_stack = stack i_call = call io_debugger = io_debugger key = key ).
+            parse_screen( i_stack = stack i_call = call io_walk = io_walk key = key ).
           ENDIF.
         ENDIF.
       ENDLOOP.
@@ -8461,31 +8661,31 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
   ENDMETHOD.
   METHOD parse_call_form.
 
-    DATA call_line TYPE zcl_ace=>ts_calls_line.
-    READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+    DATA call_line TYPE zif_ace_parse_data=>ts_calls_line.
+    READ TABLE io_walk->ms_sources-tt_calls_line
       WITH KEY eventname = i_call_name eventtype = 'FORM' INTO call_line.
     CHECK sy-subrc = 0.
 
     DATA(lv_inc) = CONV program( call_line-include ).
     IF lv_inc IS INITIAL. lv_inc = i_include. ENDIF.
 
-    READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+    READ TABLE io_walk->ms_sources-tt_progs
       WITH KEY include = lv_inc TRANSPORTING NO FIELDS.
     IF sy-subrc <> 0.
       zcl_ace_parser=>parse( EXPORTING i_program = lv_inc i_include = lv_inc
-        CHANGING cs_source = io_debugger->mo_window->ms_sources ).
+        CHANGING cs_source = io_walk->ms_sources ).
     ENDIF.
 
-    zcl_ace_source_parser=>collect_enhancements( i_program = lv_inc io_debugger = io_debugger ).
+    zcl_ace_source_parser=>collect_enhancements( i_program = lv_inc io_walk = io_walk ).
 
     DATA(lv_stack) = i_stack + 1.
-    CHECK lv_stack <= io_debugger->mo_window->m_hist_depth.
+    CHECK lv_stack <= io_walk->m_hist_depth.
 
-    READ TABLE io_debugger->mt_steps
+    READ TABLE io_walk->mt_steps
       WITH KEY program = lv_inc eventname = i_call_name eventtype = 'FORM' TRANSPORTING NO FIELDS.
     IF sy-subrc = 0. RETURN. ENDIF.
 
-    READ TABLE io_debugger->mo_window->ms_sources-tt_progs WITH KEY include = lv_inc INTO DATA(prog).
+    READ TABLE io_walk->ms_sources-tt_progs WITH KEY include = lv_inc INTO DATA(prog).
     CHECK sy-subrc = 0.
 
     DATA(lv_use_vkw) = abap_false.
@@ -8511,7 +8711,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
     DATA ls_cur_enh TYPE zif_ace_parse_data=>ts_enh_block.
     CLEAR ls_cur_enh.
 
-    FIELD-SYMBOLS <kw_tab> TYPE zcl_ace=>tt_kword.
+    FIELD-SYMBOLS <kw_tab> TYPE zif_ace_parse_data=>tt_kword.
     IF lv_use_vkw = abap_true. ASSIGN prog-v_keywords TO <kw_tab>.
     ELSE. ASSIGN prog-t_keywords TO <kw_tab>. ENDIF.
 
@@ -8520,7 +8720,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
 
       IF kw-name = 'ENHANCEMENT'.
         DATA(lv_enh_id_cur) = 0.
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs WITH KEY include = kw-include INTO DATA(enh_prog).
+        READ TABLE io_walk->ms_sources-tt_progs WITH KEY include = kw-include INTO DATA(enh_prog).
         IF sy-subrc = 0.
           READ TABLE enh_prog-scan->statements INDEX kw-index INTO DATA(ls_enh_stmt).
           IF sy-subrc = 0.
@@ -8550,21 +8750,21 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
             i_e_name    = i_call_name
             i_e_type    = 'FORM'
             i_stmt_idx  = kw-index
-            io_debugger = io_debugger ).
+            io_walk = io_walk ).
         " Re-read kw with the up-to-date tt_calls
-        READ TABLE io_debugger->mo_window->ms_sources-tt_progs
+        READ TABLE io_walk->ms_sources-tt_progs
           WITH KEY include = lv_inc INTO prog.
         IF lv_use_vkw = abap_true. ASSIGN prog-v_keywords TO <kw_tab>.
         ELSE. ASSIGN prog-t_keywords TO <kw_tab>. ENDIF.
         READ TABLE <kw_tab> WITH KEY index = kw-index INTO kw.
       ENDIF.
 
-      READ TABLE io_debugger->mt_steps
+      READ TABLE io_walk->mt_steps
         WITH KEY line = kw-line program = i_program include = kw-include TRANSPORTING NO FIELDS.
       IF sy-subrc <> 0.
-        ADD 1 TO io_debugger->m_step.
-        APPEND INITIAL LINE TO io_debugger->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
-        <step>-step = io_debugger->m_step. <step>-line = kw-line.
+        ADD 1 TO io_walk->m_step.
+        APPEND INITIAL LINE TO io_walk->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
+        <step>-step = io_walk->m_step. <step>-line = kw-line.
         <step>-program = i_program. <step>-include = kw-include.
         IF ls_cur_enh IS NOT INITIAL.
           <step>-eventtype = 'ENHANCEMENT'.
@@ -8580,23 +8780,23 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         IF call-name IS NOT INITIAL AND NOT ( call-event = 'METHOD' AND call-class IS INITIAL ).
           IF call-event = 'FORM'.
             zcl_ace_source_parser=>parse_call_form( i_call_name = call-name i_program = lv_inc
-              i_include = lv_inc i_stack = lv_stack io_debugger = io_debugger ).
+              i_include = lv_inc i_stack = lv_stack io_walk = io_walk ).
           ELSEIF call-event = 'FUNCTION'.
             DATA func TYPE rs38l_fnam.
             func = call-name.
             REPLACE ALL OCCURRENCES OF '''' IN func WITH ''.
-            IF io_debugger->mo_window->m_zcode IS INITIAL OR is_custom_code( func ).
+            IF io_walk->m_zcode IS INITIAL OR is_custom_code( func ).
               DATA lv_finc TYPE progname.
               CALL FUNCTION 'FUNCTION_INCLUDE_INFO'
                 CHANGING funcname = func include = lv_finc EXCEPTIONS OTHERS = 6.
               IF sy-subrc = 0.
                 zcl_ace_source_parser=>code_execution_scanner( i_program = lv_finc i_include = lv_finc
-                  i_stack = lv_stack i_evtype = 'FUNCTION' i_evname = CONV #( func ) io_debugger = io_debugger ).
+                  i_stack = lv_stack i_evtype = 'FUNCTION' i_evname = CONV #( func ) io_walk = io_walk ).
               ENDIF.
             ENDIF.
           ELSEIF call-event = 'METHOD'.
             zcl_ace_source_parser=>parse_class( i_include = lv_inc i_call = call
-              i_stack = lv_stack io_debugger = io_debugger key = kw ).
+              i_stack = lv_stack io_walk = io_walk key = kw ).
           ENDIF.
         ENDIF.
       ENDLOOP.
@@ -8611,13 +8811,13 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
           program       TYPE program,
           include       TYPE progname,
           stack         TYPE i,
-          class_call    TYPE zcl_ace=>ts_calls.
+          class_call    TYPE zif_ace_parse_data=>ts_calls.
 
     cl_key = i_call-class.
     stack = i_stack.
 
     DATA(lv_local_exists) = abap_false.
-    READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+    READ TABLE io_walk->ms_sources-tt_calls_line
       WITH KEY class = i_call-class TRANSPORTING NO FIELDS.
     IF sy-subrc = 0. lv_local_exists = abap_true. ENDIF.
 
@@ -8627,7 +8827,7 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         EXCEPTIONS _internal_class_not_existing = 1 OTHERS = 2.
     ENDIF.
 
-    IF io_debugger->mo_window->m_zcode IS INITIAL
+    IF io_walk->m_zcode IS INITIAL
        OR is_custom_code( i_call-class )
        OR meth_includes IS INITIAL.
 
@@ -8635,13 +8835,13 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         prefix = i_call-class && repeat( val = `=` occ = 30 - strlen( i_call-class ) ).
         include = program = prefix && 'CP'.
         ZCL_ACE_PARSER=>parse( EXPORTING i_program = program i_include = include
-          i_class = i_call-class CHANGING cs_source = io_debugger->mo_window->ms_sources ).
+          i_class = i_call-class CHANGING cs_source = io_walk->ms_sources ).
       ELSE.
         program = i_include.
       ENDIF.
 
       IF i_call-super IS INITIAL.
-        READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+        READ TABLE io_walk->ms_sources-tt_calls_line
           WITH KEY class = cl_key eventtype = 'METHOD' eventname = i_call-name INTO DATA(call_line).
       ELSE.
         sy-subrc = 1.
@@ -8649,8 +8849,8 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
 
       IF sy-subrc <> 0.
         WHILE call_line IS INITIAL.
-          LOOP AT io_debugger->mo_window->ms_sources-t_classes INTO DATA(ls_class) WHERE clsname = cl_key.
-            READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+          LOOP AT io_walk->ms_sources-t_classes INTO DATA(ls_class) WHERE clsname = cl_key.
+            READ TABLE io_walk->ms_sources-tt_calls_line
               WITH KEY class = ls_class-refclsname eventtype = 'METHOD' eventname = i_call-name INTO call_line.
             IF sy-subrc = 0. EXIT. ENDIF.
           ENDLOOP.
@@ -8660,26 +8860,26 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
       ENDIF.
 
       IF call_line IS INITIAL.
-        READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+        READ TABLE io_walk->ms_sources-tt_calls_line
           WITH KEY class = cl_key eventtype = 'METHOD' eventname = i_call-name INTO call_line.
       ENDIF.
 
       IF sy-subrc = 0.
         IF call_line-include IS NOT INITIAL. include = call_line-include. ENDIF.
         IF i_call-name = 'CONSTRUCTOR'.
-          READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+          READ TABLE io_walk->ms_sources-tt_calls_line
             WITH KEY class = cl_key eventtype = 'METHOD' eventname = 'CLASS_CONSTRUCTOR' INTO DATA(call_super).
           IF sy-subrc = 0.
             zcl_ace_source_parser=>parse_call( EXPORTING i_index = call_super-index
               i_e_name = 'CLASS_CONSTRUCTOR' i_e_type = call_line-eventtype
               i_program = CONV #( include ) i_include = CONV #( include )
-              i_class = call_line-class i_stack = i_stack io_debugger = io_debugger ).
+              i_class = call_line-class i_stack = i_stack io_walk = io_walk ).
           ENDIF.
         ENDIF.
         zcl_ace_source_parser=>parse_call( EXPORTING i_index = call_line-index
           i_e_name = call_line-eventname i_e_type = call_line-eventtype
           i_program = CONV #( include ) i_include = CONV #( include )
-          i_class = call_line-class i_stack = i_stack io_debugger = io_debugger ).
+          i_class = call_line-class i_stack = i_stack io_walk = io_walk ).
       ENDIF.
     ENDIF.
 
@@ -8723,9 +8923,9 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         CONDENSE code-line.
         IF code-line = 'PROCESS BEFORE OUTPUT'.
           pbo = abap_true. CLEAR pai.
-          APPEND INITIAL LINE TO io_debugger->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
-          ADD 1 TO io_debugger->m_step.
-          <step>-step = io_debugger->m_step. <step>-line = key-line.
+          APPEND INITIAL LINE TO io_walk->mt_steps ASSIGNING FIELD-SYMBOL(<step>).
+          ADD 1 TO io_walk->m_step.
+          <step>-step = io_walk->m_step. <step>-line = key-line.
           <step>-eventname = i_call-name. <step>-eventtype = i_call-event.
           <step>-stacklevel = stack. <step>-program = key-program. <step>-include = key-include.
           CONTINUE.
@@ -8734,13 +8934,13 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         CHECK pbo IS NOT INITIAL.
         SPLIT code-line AT | | INTO TABLE split.
         CHECK split[ 1 ] = 'MODULE'.
-        READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+        READ TABLE io_walk->ms_sources-tt_calls_line
           WITH KEY program = key-program eventtype = 'MODULE' eventname = split[ 2 ] INTO DATA(call_line).
         IF sy-subrc = 0.
           ZCL_ACE_SOURCE_PARSER=>parse_call( EXPORTING i_index = call_line-index
             i_e_name = call_line-eventname i_e_type = call_line-eventtype
             i_program = CONV #( call_line-program ) i_include = CONV #( call_line-include )
-            i_stack = stack io_debugger = io_debugger ).
+            i_stack = stack io_walk = io_walk ).
         ENDIF.
       ENDLOOP.
 
@@ -8748,9 +8948,9 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         CONDENSE code-line.
         IF code-line = 'PROCESS AFTER INPUT'.
           CLEAR pbo. pai = abap_true.
-          APPEND INITIAL LINE TO io_debugger->mt_steps ASSIGNING <step>.
-          ADD 1 TO io_debugger->m_step.
-          <step>-step = io_debugger->m_step. <step>-line = key-line.
+          APPEND INITIAL LINE TO io_walk->mt_steps ASSIGNING <step>.
+          ADD 1 TO io_walk->m_step.
+          <step>-step = io_walk->m_step. <step>-line = key-line.
           <step>-eventname = i_call-name. <step>-eventtype = i_call-event.
           <step>-stacklevel = stack. <step>-program = key-program. <step>-include = key-include.
           CONTINUE.
@@ -8759,13 +8959,13 @@ CLASS ZCL_ACE_SOURCE_PARSER IMPLEMENTATION.
         CHECK pai IS NOT INITIAL.
         SPLIT code-line AT | | INTO TABLE split.
         CHECK split[ 1 ] = 'MODULE'.
-        READ TABLE io_debugger->mo_window->ms_sources-tt_calls_line
+        READ TABLE io_walk->ms_sources-tt_calls_line
           WITH KEY program = key-program eventtype = 'MODULE' eventname = split[ 2 ] INTO call_line.
         IF sy-subrc = 0.
           ZCL_ACE_SOURCE_PARSER=>parse_call( EXPORTING i_index = call_line-index
             i_e_name = call_line-eventname i_e_type = call_line-eventtype
             i_program = CONV #( call_line-program ) i_include = CONV #( call_line-include )
-            i_stack = stack io_debugger = io_debugger ).
+            i_stack = stack io_walk = io_walk ).
         ENDIF.
       ENDLOOP.
 
@@ -9520,7 +9720,7 @@ CLASS ZCL_ACE_RTTI_TREE IMPLEMENTATION.
       mo_viewer->mv_cmap_focus = lv_pkg_prog.
       READ TABLE mo_viewer->mt_pkg_objects INTO DATA(ls_pkg_focus_obj) WITH KEY prog = lv_pkg_prog.
       IF sy-subrc = 0 AND ls_pkg_focus_obj-obj_type = 'PROG'.
-        CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+        CLEAR: mo_viewer->mo_window->mt_steps, mo_viewer->mo_window->m_step, mo_viewer->mo_window->mt_calls.
         mo_viewer->mo_window->apply_depth( ).
       ENDIF.
       " If a diagram window is already open, live-rebuild the Class Map for this class
@@ -9644,13 +9844,13 @@ CLASS ZCL_ACE_RTTI_TREE IMPLEMENTATION.
       evtype = 'EVENT'
       evname = lv_ev_name ).
     CLEAR mo_viewer->mo_window->ms_sel_call.
-    CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, mo_viewer->mo_window->mt_calls.
+    CLEAR: mo_viewer->mo_window->mt_steps, mo_viewer->mo_window->m_step, mo_viewer->mo_window->mt_calls.
     zcl_ace_source_parser=>code_execution_scanner(
       i_program   = lv_ev_program
       i_include   = lv_ev_program
       i_evtype    = 'EVENT'
       i_evname    = lv_ev_name
-      io_debugger = mo_viewer ).
+      io_walk = mo_viewer->mo_window ).
     mo_viewer->mo_window->show_coverage( ).
     mo_viewer->mo_window->show_stack( ).
     IF mo_viewer->mo_window->mo_mermaid IS NOT INITIAL
@@ -9755,9 +9955,9 @@ CLASS ZCL_ACE_RTTI_TREE IMPLEMENTATION.
     READ TABLE mo_viewer->mo_window->ms_sources-tt_progs
       WITH KEY include = lv_cm_include INTO DATA(ls_cm_check).
     IF sy-subrc = 0 AND ls_cm_check-tt_enh_blocks IS INITIAL.
-      ZCL_ACE_SOURCE_PARSER=>collect_enhancements( i_program = lv_cm_include io_debugger = mo_viewer ).
+      ZCL_ACE_SOURCE_PARSER=>collect_enhancements( i_program = lv_cm_include io_walk = mo_viewer->mo_window ).
     ELSEIF sy-subrc <> 0.
-      ZCL_ACE_SOURCE_PARSER=>collect_enhancements( i_program = lv_cm_include io_debugger = mo_viewer ).
+      ZCL_ACE_SOURCE_PARSER=>collect_enhancements( i_program = lv_cm_include io_walk = mo_viewer->mo_window ).
     ENDIF.
     READ TABLE mo_viewer->mo_window->ms_sources-tt_progs
       WITH KEY include = lv_cm_include INTO DATA(ls_cm_prog2).
@@ -10183,7 +10383,7 @@ METHOD hndl_expand_empty.
       zcl_ace_source_parser=>parse_call(
         i_index = ls_cl-index i_e_name = lv_mth i_e_type = 'METHOD'
         i_class = ls_cl-class i_program = ls_cl-program i_include = lv_inc
-        i_stack = 0 i_no_steps = abap_true io_debugger = mo_viewer ).
+        i_stack = 0 i_no_steps = abap_true io_walk = mo_viewer->mo_window ).
       DATA lv_vcnt TYPE i.
       LOOP AT mo_viewer->mo_window->ms_sources-t_vars TRANSPORTING NO FIELDS
         WHERE program = ls_cl-program AND class = ls_cl-class
@@ -10453,7 +10653,7 @@ METHOD expand_class.
           zcl_ace_source_parser=>parse_call(
             i_index = lv_m-index i_e_name = lv_m-eventname i_e_type = 'METHOD'
             i_class = lv_m-class i_program = lv_m-program i_include = lv_m-include
-            i_stack = 0 i_no_steps = abap_true io_debugger = mo_viewer ).
+            i_stack = 0 i_no_steps = abap_true io_walk = mo_viewer->mo_window ).
         ENDIF.
       ENDIF.
       DATA lv_vcnt TYPE i.
@@ -10620,7 +10820,7 @@ METHOD expand_vars_method.
       zcl_ace_source_parser=>parse_call(
         i_index = ls_cl-index i_e_name = i_method i_e_type = 'METHOD'
         i_class = i_class i_program = ls_cl-program i_include = ls_cl-include
-        i_stack = 0 i_no_steps = abap_true io_debugger = mo_viewer ).
+        i_stack = 0 i_no_steps = abap_true io_walk = mo_viewer->mo_window ).
     ENDIF.
     LOOP AT mo_viewer->mo_window->ms_sources-t_vars INTO DATA(lv_v)
       WHERE program = i_program AND class = i_class
@@ -10884,7 +11084,7 @@ WHEN OTHERS.
                                          name      = i_name
       TRANSPORTING NO FIELDS.
     IF sy-subrc <> 0.
-      INSERT VALUE zcl_ace=>ts_vars(
+      INSERT VALUE zif_ace_parse_data=>ts_vars(
         program   = i_program
         include   = i_include
         class     = mv_class_name
@@ -10997,7 +11197,7 @@ CLASS ZCL_ACE_PARSE_PARAMS IMPLEMENTATION.
       ENDIF.
     ENDIF.
 
-    DATA: ls_param TYPE zcl_ace=>ts_params.
+    DATA: ls_param TYPE zif_ace_parse_data=>ts_params.
 
     WHILE lv_tok_idx <= stmt-to.
       READ TABLE io_scan->tokens INDEX lv_tok_idx INTO DATA(tok).
@@ -11196,7 +11396,7 @@ CLASS zcl_ace_parse_handlers IMPLEMENTATION.
     READ TABLE io_scan->tokens INDEX ls_stmt-from + 1 INTO DATA(ls_tok2).
     CHECK sy-subrc = 0 AND ls_tok2-str = 'EVENT'.
 
-    DATA lt_calls TYPE zcl_ace=>tt_calls.
+    DATA lt_calls TYPE zif_ace_parse_data=>tt_calls.
     resolve_raise_event(
       EXPORTING io_scan    = io_scan
                 i_stmt_idx = i_stmt_idx
@@ -11384,7 +11584,7 @@ CLASS zcl_ace_parse_handlers IMPLEMENTATION.
         ENDLOOP.
       ENDIF.
 
-      APPEND VALUE zcl_ace=>ts_calls(
+      APPEND VALUE zif_ace_parse_data=>ts_calls(
         event = 'METHOD'
         class = lv_class
         name  = ls_hm-hdl_method
@@ -11874,10 +12074,10 @@ METHOD collect_method_calls.
     DATA lv_dummy    TYPE string.
     DATA ls_prev     LIKE LINE OF io_scan->tokens.
     DATA ls_next     LIKE LINE OF io_scan->tokens.
-    DATA lv_c        TYPE zcl_ace=>ts_calls.
+    DATA lv_c        TYPE zif_ace_parse_data=>ts_calls.
     DATA lv_rtype    TYPE string.
-    DATA lt_bind     TYPE zcl_ace=>tt_param_bindings.
-    DATA ls_b        TYPE zcl_ace=>ts_param_binding.
+    DATA lt_bind     TYPE zif_ace_parse_data=>tt_param_bindings.
+    DATA ls_b        TYPE zif_ace_parse_data=>ts_param_binding.
     DATA lv_single   TYPE string.
     DATA lv_pos      TYPE abap_bool.
     DATA lv_lhs      TYPE string.
@@ -12257,7 +12457,7 @@ METHOD collect_method_calls.
     ENDIF.
 
     DATA(lv_super) = get_super( is_source = cs_source ).
-    DATA lt_new_calls TYPE zcl_ace=>tt_calls.
+    DATA lt_new_calls TYPE zif_ace_parse_data=>tt_calls.
 
     CASE lv_kw.
 
@@ -12265,7 +12465,7 @@ METHOD collect_method_calls.
       WHEN 'PERFORM'.
         READ TABLE io_scan->tokens INDEX ls_stmt-from + 1 INTO DATA(ls_tok).
         CHECK sy-subrc = 0.
-        DATA ls_pf_call  TYPE zcl_ace=>ts_calls.
+        DATA ls_pf_call  TYPE zif_ace_parse_data=>ts_calls.
         DATA lv_pf_sec   TYPE string.
         DATA lv_pf_act_i TYPE i.
         DATA ls_pf_bind  TYPE zif_ace_parse_data=>ts_param_binding.
@@ -12290,7 +12490,7 @@ METHOD collect_method_calls.
           ENDCASE.
           lv_pf_i = lv_pf_i + 1.
         ENDWHILE.
-        DATA lt_pf_params TYPE TABLE OF zcl_ace=>ts_params WITH EMPTY KEY.
+        DATA lt_pf_params TYPE TABLE OF zif_ace_parse_data=>ts_params WITH EMPTY KEY.
         lt_pf_params = VALUE #( FOR p IN cs_source-t_params
           WHERE ( event = 'FORM' AND name = ls_pf_call-name ) ( p ) ).
         SORT lt_pf_params BY line.
@@ -12324,7 +12524,7 @@ METHOD collect_method_calls.
         CHECK sy-subrc = 0.
         DATA(lv_fname) = ls_tok-str.
         REPLACE ALL OCCURRENCES OF '''' IN lv_fname WITH ''.
-        DATA(ls_cf_call) = VALUE zcl_ace=>ts_calls( event = 'FUNCTION' name = lv_fname ).
+        DATA(ls_cf_call) = VALUE zif_ace_parse_data=>ts_calls( event = 'FUNCTION' name = lv_fname ).
         " Collect parameter bindings (formal = actual) per section
         DATA lv_cf_sec TYPE string.
         DATA lv_cf_i   TYPE i.
@@ -12374,7 +12574,7 @@ METHOD collect_method_calls.
       WHEN 'CALL METHOD' OR 'CALL BADI'.
         READ TABLE io_scan->tokens INDEX ls_stmt-from + 2 INTO ls_tok.
         CHECK sy-subrc = 0 AND ls_tok-str IS NOT INITIAL.
-        DATA(lv_call) = VALUE zcl_ace=>ts_calls( event = 'METHOD' ).
+        DATA(lv_call) = VALUE zif_ace_parse_data=>ts_calls( event = 'METHOD' ).
         DATA(lv_str)  = ls_tok-str.
         " Split at the LAST arrow so obj->attr->meth keeps its full chain
         DATA(lv_cm_pi) = find( val = lv_str sub = '->' occ = -1 ).
@@ -12463,12 +12663,12 @@ METHOD collect_method_calls.
         DATA(lv_ev_name) = ls_tok-str.
         LOOP AT cs_source-tt_handler_map INTO DATA(ls_hm)
           WHERE event_name = lv_ev_name.
-          APPEND VALUE zcl_ace=>ts_calls(
+          APPEND VALUE zif_ace_parse_data=>ts_calls(
             event = 'METHOD' class = ls_hm-hdl_class name = ls_hm-hdl_method type = 'H' )
             TO lt_new_calls.
         ENDLOOP.
         IF lt_new_calls IS INITIAL.
-          APPEND VALUE zcl_ace=>ts_calls( event = 'EVENT' name = lv_ev_name class = mv_class_name )
+          APPEND VALUE zif_ace_parse_data=>ts_calls( event = 'EVENT' name = lv_ev_name class = mv_class_name )
             TO lt_new_calls.
         ENDIF.
 
@@ -12490,7 +12690,7 @@ METHOD collect_method_calls.
               CONDENSE lv_cn NO-GAPS.
               " NEW #( ) — inferred type, no class to record
               IF lv_cn IS NOT INITIAL AND lv_cn <> '#'.
-                APPEND VALUE zcl_ace=>ts_calls(
+                APPEND VALUE zif_ace_parse_data=>ts_calls(
                   event = 'METHOD' class = lv_cn name = 'CONSTRUCTOR' ) TO lt_new_calls.
               ENDIF.
               lv_ci = lv_ci + 1.
@@ -12573,7 +12773,7 @@ METHOD collect_method_calls.
         CONDENSE lv_co_class NO-GAPS.
         CHECK lv_co_class IS NOT INITIAL.
 
-        DATA(ls_co_call) = VALUE zcl_ace=>ts_calls(
+        DATA(ls_co_call) = VALUE zif_ace_parse_data=>ts_calls(
           event = 'METHOD' class = lv_co_class name = 'CONSTRUCTOR' ).
 
         " Collect EXPORTING bindings (actual → formal, direction 'I')
@@ -12625,7 +12825,7 @@ METHOD collect_method_calls.
           IF ls_rx_t-str = 'TYPE'.
             READ TABLE io_scan->tokens INDEX lv_rx_i + 1 INTO DATA(ls_rx_cls).
             IF sy-subrc = 0 AND ls_rx_cls-str IS NOT INITIAL.
-              APPEND VALUE zcl_ace=>ts_calls(
+              APPEND VALUE zif_ace_parse_data=>ts_calls(
                 event = 'METHOD' class = ls_rx_cls-str name = 'CONSTRUCTOR' )
                 TO lt_new_calls.
             ENDIF.
@@ -12966,7 +13166,7 @@ CLASS ZCL_ACE_PARSE_CALCS IMPLEMENTATION.
   ENDMETHOD.
   METHOD append_calc.
     " Deduplicated in GET_CODE_FLOW via SORT + DELETE ADJACENT DUPLICATES
-    APPEND VALUE zcl_ace=>ts_var(
+    APPEND VALUE zif_ace_parse_data=>ts_var(
       program = i_program include = i_include
       class = i_class eventtype = i_eventtype eventname = i_eventname
       line = i_line name = i_name )
@@ -12975,7 +13175,7 @@ CLASS ZCL_ACE_PARSE_CALCS IMPLEMENTATION.
   ENDMETHOD.
   METHOD append_comp.
     " Deduplicated in GET_CODE_FLOW via SORT + DELETE ADJACENT DUPLICATES
-    APPEND VALUE zcl_ace=>ts_var(
+    APPEND VALUE zif_ace_parse_data=>ts_var(
       program = i_program include = i_include
       class = i_class eventtype = i_eventtype eventname = i_eventname
       line = i_line name = i_name )
@@ -12994,6 +13194,26 @@ CLASS ZCL_ACE_PARSER IMPLEMENTATION.
         i_run     = i_run
       CHANGING
         cs_source = cs_source ).
+  ENDMETHOD.
+  METHOD parse_calls.
+    " The unit context every statement of this include is parsed under —
+    " which class, which event — taken from the include's own entry.
+    READ TABLE cs_source-tt_calls_line WITH KEY include = i_include INTO DATA(ls_ctx).
+    LOOP AT cs_source-tt_progs INTO DATA(ls_pre) WHERE include = i_include.
+      LOOP AT ls_pre-t_keywords INTO DATA(ls_prekw) WHERE calls_parsed = abap_false.
+        parse_tokens(
+          EXPORTING
+            i_program  = CONV #( COND string( WHEN ls_prekw-program IS NOT INITIAL
+                                              THEN ls_prekw-program ELSE i_program ) )
+            i_include  = CONV #( ls_prekw-include )
+            i_stmt_idx = ls_prekw-index
+            i_class    = ls_ctx-class
+            i_evtype   = ls_ctx-eventtype
+            i_ev_name  = ls_ctx-eventname
+          CHANGING
+            cs_source  = cs_source ).
+      ENDLOOP.
+    ENDLOOP.
   ENDMETHOD.
   METHOD parse_tokens.
     DATA: lv_class     TYPE string,
@@ -13412,6 +13632,7 @@ METHOD build_html.
       i_program     = i_program
       i_title       = |Code Metrics: { i_program }|
       i_label       = |{ i_program }|
+      i_anchor      = 'metrics-single'
     IMPORTING
       e_has_units   = DATA(lv_has_units)
     CHANGING
@@ -13423,6 +13644,7 @@ METHOD build_html.
     RETURN.
   ENDIF.
 
+  html_visual_script( CHANGING ct_html = rv ).
   html_legend( CHANGING ct_html = rv ).
 
 ENDMETHOD.
@@ -13437,9 +13659,9 @@ METHOD build_html_package.
   DATA lv_idx      TYPE i.
   DATA lv_objects  TYPE i.
 
-  " One calculation per object, in the order the package tree lists them:
-  " programs first, then classes, interfaces, function groups.
-  LOOP AT it_objects INTO DATA(ls_obj).
+  DATA(lt_objects) = it_objects.
+  SORT lt_objects BY obj_name obj_type.
+  LOOP AT lt_objects INTO DATA(ls_obj).
     lv_idx = lv_idx + 1.
     DATA(lv_anchor) = |o{ lv_idx }|.
     DATA(lv_oname)  = CONV string( ls_obj-obj_name ).
@@ -13477,13 +13699,16 @@ METHOD build_html_package.
     RETURN.
   ENDIF.
 
-  APPEND |<p>Objects with code: <b>{ lv_objects }</b>| TO rv.
-  APPEND |&nbsp;&nbsp;Units analysed: <b>{ ls_pkg_tot-units }</b></p>| TO rv.
-  APPEND |<p>Total Cyclomatic Complexity: <b>{ ls_pkg_tot-cc }</b>| TO rv.
+  APPEND |<p>Objects with code: <b id="metrics-summary-count">{ lv_objects }</b>| TO rv.
+  APPEND |&nbsp;&nbsp;Units analysed: <b id="metrics-units">{ ls_pkg_tot-units }</b></p>| TO rv.
+  APPEND |<p>Total Cyclomatic Complexity: <b id="metrics-cc">{ ls_pkg_tot-cc }</b>| TO rv.
   APPEND |&nbsp;&nbsp;LOC / LLOC / CLOC / CLOC%: | &&
-         |<b>{ ls_pkg_tot-loc }</b> / <b>{ ls_pkg_tot-lloc }</b> / | TO rv.
-  APPEND |<b>{ ls_pkg_tot-cloc }</b> / | &&
-         |<b>{ pct( i_part = ls_pkg_tot-cloc i_whole = ls_pkg_tot-loc ) }</b></p>| TO rv.
+         |<b id="metrics-loc">{ ls_pkg_tot-loc }</b> / <b id="metrics-lloc">{ ls_pkg_tot-lloc }</b> / | TO rv.
+  APPEND |<b id="metrics-cloc">{ ls_pkg_tot-cloc }</b> / | &&
+         |<b id="metrics-ratio">{ pct( i_part = ls_pkg_tot-cloc i_whole = ls_pkg_tot-loc ) }</b></p>| TO rv.
+
+  html_visual_toolbar( CHANGING ct_html = rv ).
+  APPEND '<h3>Objects (<span id="metrics-count"></span>)</h3><div id="metrics-picker"></div>' TO rv.
 
   " eta / Vocab / Difficulty are dictionary-based and only defined inside one
   " object, so the package row sums what is summable and leaves those empty.
@@ -13492,9 +13717,12 @@ METHOD build_html_package.
   ls_pkg_row-length = ls_pkg_tot-n1 + ls_pkg_tot-n2.
   APPEND ls_pkg_row TO lt_overview.
 
-  html_section( EXPORTING i_name  = |Objects ({ lv_objects })|
+  APPEND '<div id="metrics-table-panel">' TO rv.
+  html_section( EXPORTING i_name  = ''
+                          i_id    = 'metrics-objects'
                           it_rows = lt_overview
                 CHANGING  ct_html = rv ).
+  APPEND '</div><div id="metrics-map" style="display:none"></div>' TO rv.
 
   APPEND LINES OF lt_details TO rv.
 
@@ -13506,9 +13734,196 @@ METHOD build_html_package.
     APPEND '</pre>' TO rv.
   ENDIF.
 
+  html_visual_script( CHANGING ct_html = rv ).
   html_legend( CHANGING ct_html = rv ).
 
 ENDMETHOD.
+METHOD html_visual_toolbar.
+  APPEND '<style>' TO ct_html.
+  APPEND '#metrics-toolbar{display:flex;align-items:center;gap:8px;margin:12px 0}' TO ct_html.
+  APPEND '#metrics-toolbar button,#metrics-toolbar select{font:inherit}' TO ct_html.
+  APPEND '#metrics-toolbar button[aria-pressed=true]{font-weight:bold;background:#D6E4F7}' TO ct_html.
+  APPEND '#metrics-picker{display:flex;flex-wrap:wrap;gap:4px 16px;margin:8px 0}' TO ct_html.
+  APPEND '#metrics-picker label{white-space:nowrap}' TO ct_html.
+  APPEND '#metrics-map svg text{font-family:Consolas,monospace;pointer-events:none}' TO ct_html.
+  APPEND '</style>' TO ct_html.
+  APPEND '<div id="metrics-toolbar">' TO ct_html.
+  APPEND '<button type="button" id="metrics-table-button" aria-pressed="true">Table</button>' TO ct_html.
+  APPEND '<button type="button" id="metrics-map-button" aria-pressed="false">Visual</button>' TO ct_html.
+  APPEND '<label style="display:none">Indicator <select id="metrics-indicator">' TO ct_html.
+  APPEND '<option value="loc">LOC</option><option value="lloc">LLOC</option><option value="cloc">CLOC</option><option value="cc">CC</option></select></label>' TO ct_html.
+  APPEND '</div>' TO ct_html.
+ENDMETHOD.
+
+
+METHOD html_visual_script.
+  APPEND '<script>' TO ct_html.
+  APPEND '(function () {' TO ct_html.
+  APPEND '  var d = document, ns = "http://www.w3.org/2000/svg";' TO ct_html.
+  APPEND '  function byId(id) { return d.getElementById(id); }' TO ct_html.
+  APPEND '  function array(list) { return Array.prototype.slice.call(list); }' TO ct_html.
+  APPEND '  function text(node, value) { node.textContent = value; }' TO ct_html.
+  APPEND '  function svg(tag, attributes, parent, label) {' TO ct_html.
+  APPEND '    var node = d.createElementNS(ns, tag);' TO ct_html.
+  APPEND '    Object.keys(attributes).forEach(function (key) { node.setAttribute(key, attributes[key]); });' TO ct_html.
+  APPEND '    if (label !== undefined) text(node, label);' TO ct_html.
+  APPEND '    parent.appendChild(node);' TO ct_html.
+  APPEND '    return node;' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  var table = byId("metrics-objects"), rows = table ? array(table.rows) : [];' TO ct_html.
+  APPEND '  var total = rows.pop(), single = byId("metrics-single");' TO ct_html.
+  APPEND '  var original = total ? array(total.cells).map(function (cell) { return cell.textContent; }) : [];' TO ct_html.
+  APPEND '  var map = byId("metrics-map"), indicator = byId("metrics-indicator");' TO ct_html.
+  APPEND '  var tableButton = byId("metrics-table-button"), mapButton = byId("metrics-map-button");' TO ct_html.
+  APPEND '  var picker = byId("metrics-picker"), showMap = false;' TO ct_html.
+  APPEND '  var objects = rows.slice(1).map(function (row) {' TO ct_html.
+  APPEND '    var link = row.cells[0].getElementsByTagName("a")[0];' TO ct_html.
+  APPEND '    var section = byId(link.getAttribute("href").slice(1));' TO ct_html.
+  APPEND '    var choice = d.createElement("input"), label = d.createElement("label");' TO ct_html.
+  APPEND '    choice.type = "checkbox";' TO ct_html.
+  APPEND '    choice.checked = true;' TO ct_html.
+  APPEND '    choice.onchange = refresh;' TO ct_html.
+  APPEND '    label.appendChild(choice);' TO ct_html.
+  APPEND '    label.appendChild(d.createTextNode(" " + link.textContent));' TO ct_html.
+  APPEND '    picker.appendChild(label);' TO ct_html.
+  APPEND '    return { name: link.textContent, row: row, section: section, choice: choice,' TO ct_html.
+  APPEND '      loc: Number(row.cells[15].textContent), cc: Number(row.cells[2].textContent), lloc: Number(row.cells[16].textContent), cloc: Number(row.cells[17].textContent),' TO ct_html.
+  APPEND '      units: readUnits(section) };' TO ct_html.
+  APPEND '  });' TO ct_html.
+  APPEND '  function readUnits(section) {' TO ct_html.
+  APPEND '    return array(section.querySelectorAll("[data-unit]")).map(function (unit) {' TO ct_html.
+  APPEND '      return { name: unit.getAttribute("data-unit"), loc: Number(unit.getAttribute("data-loc")),' TO ct_html.
+  APPEND '        cc: Number(unit.getAttribute("data-cc")), lloc: Number(unit.getAttribute("data-lloc")),' TO ct_html.
+  APPEND '        cloc: Number(unit.getAttribute("data-cloc")) };' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  var singleUnits = single ? readUnits(single) : [];' TO ct_html.
+  APPEND '  function time(seconds) {' TO ct_html.
+  APPEND '    seconds = Math.round(seconds);' TO ct_html.
+  APPEND '    var hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);' TO ct_html.
+  APPEND '    return hours ? hours + "h " + minutes + "m" : (minutes ? minutes + "m " : "") + seconds % 60 + "s";' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  function totals(selected) {' TO ct_html.
+  APPEND '    var columns = [1, 2, 4, 5, 6, 10, 12, 13, 14, 15, 16, 17], sums = {};' TO ct_html.
+  APPEND '    columns.forEach(function (column) {' TO ct_html.
+  APPEND '      sums[column] = selected.reduce(function (sum, item) {' TO ct_html.
+  APPEND '        var cell = item.row.cells[column];' TO ct_html.
+  APPEND '        return sum + Number(item.section.getAttribute("data-col-" + column) || cell.textContent.replace(",", "."));' TO ct_html.
+  APPEND '      }, 0);' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '    var ratio = sums[15] ? (100 * sums[17] / sums[15]).toFixed(1) + "%" : "-";' TO ct_html.
+  APPEND '    columns.forEach(function (column) {' TO ct_html.
+  APPEND '      var value = sums[column];' TO ct_html.
+  APPEND '      if (column === 13) value = time(value);' TO ct_html.
+  APPEND '      else if (column === 10 || column === 12 || column === 14) value = value.toFixed(2);' TO ct_html.
+  APPEND '      text(total.cells[column], selected.length === objects.length ? original[column] : value);' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '    text(total.cells[18], selected.length === objects.length ? original[18] : ratio);' TO ct_html.
+  APPEND '    text(byId("metrics-count"), selected.length + "/" + objects.length);' TO ct_html.
+  APPEND '    text(byId("metrics-summary-count"), selected.length);' TO ct_html.
+  APPEND '    text(byId("metrics-units"), sums[1]);' TO ct_html.
+  APPEND '    text(byId("metrics-cc"), sums[2]);' TO ct_html.
+  APPEND '    text(byId("metrics-loc"), sums[15]);' TO ct_html.
+  APPEND '    text(byId("metrics-lloc"), sums[16]);' TO ct_html.
+  APPEND '    text(byId("metrics-cloc"), sums[17]);' TO ct_html.
+  APPEND '    text(byId("metrics-ratio"), total.cells[18].textContent);' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  /* Split the long side in proportion to the selected metric. */' TO ct_html.
+  APPEND '  function layout(items, key, x, y, w, h, draw) {' TO ct_html.
+  APPEND '    if (!items.length) return;' TO ct_html.
+  APPEND '    if (items.length === 1) { draw(items[0], x, y, w, h); return; }' TO ct_html.
+  APPEND '    var sum = items.reduce(function (n, item) { return n + Math.max(1, item[key]); }, 0);' TO ct_html.
+  APPEND '    var split = 1, left = Math.max(1, items[0][key]);' TO ct_html.
+  APPEND '    while (split < items.length - 1) {' TO ct_html.
+  APPEND '      var next = Math.max(1, items[split][key]);' TO ct_html.
+  APPEND '      if (Math.abs(left + next - sum / 2) > Math.abs(left - sum / 2)) break;' TO ct_html.
+  APPEND '      left += next;' TO ct_html.
+  APPEND '      split++;' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '    var share = left / sum, first = items.slice(0, split), rest = items.slice(split);' TO ct_html.
+  APPEND '    if (w >= h) {' TO ct_html.
+  APPEND '      layout(first, key, x, y, w * share, h, draw);' TO ct_html.
+  APPEND '      layout(rest, key, x + w * share, y, w * (1 - share), h, draw);' TO ct_html.
+  APPEND '    } else {' TO ct_html.
+  APPEND '      layout(first, key, x, y, w, h * share, draw);' TO ct_html.
+  APPEND '      layout(rest, key, x, y + h * share, w, h * (1 - share), draw);' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  function paint(selected) {' TO ct_html.
+  APPEND '    text(map, "");' TO ct_html.
+  APPEND '    if (!single && !selected.length) { text(map, "No objects selected."); return; }' TO ct_html.
+  APPEND '    var key = indicator.value, width = Math.max(360, map.clientWidth), height = 700;' TO ct_html.
+  APPEND '    var chart = svg("svg", { viewBox: "0 0 " + width + " " + height, width: "100%", height: height,' TO ct_html.
+  APPEND '      role: "img", "aria-label": (single ? "Code metrics by " : "Package metrics by ") + key.toUpperCase() }, map);' TO ct_html.
+  APPEND '    var units = single ? singleUnits : selected.reduce(function (all, item) { return all.concat(item.units); }, []);' TO ct_html.
+  APPEND '    var unitMax = units.reduce(function (max, unit) { return Math.max(max, unit[key]); }, 1);' TO ct_html.
+  APPEND '    function sorted(items) { return items.slice().sort(function (a, b) { return b[key] - a[key]; }); }' TO ct_html.
+  APPEND '    function tile(parent, item, x, y, w, h, fill) {' TO ct_html.
+  APPEND '      var box = svg("svg", { x: x, y: y, width: w, height: h, overflow: "hidden" }, parent);' TO ct_html.
+  APPEND '      svg("rect", { width: w, height: h, fill: fill, stroke: "#fff" }, box);' TO ct_html.
+  APPEND '      var value = String(item[key]);' TO ct_html.
+  APPEND '      svg("title", {}, box, item.name + " | " + key.toUpperCase() + " " + value);' TO ct_html.
+  APPEND '      var name = item.name.toLowerCase().replace(/[a-z]/, function (letter) { return letter.toUpperCase(); });' TO ct_html.
+  APPEND '      var pad = Math.min(4, w / 8, h / 8), charWidth = 0.64;' TO ct_html.
+  APPEND '      var available = w - 2 * pad;' TO ct_html.
+  APPEND '      var size = Math.min(12, h - 2 * pad, available / (value.length * charWidth));' TO ct_html.
+  APPEND '      svg("text", { x: w - pad, y: pad + size * .8, "text-anchor": "end",' TO ct_html.
+  APPEND '        "font-size": size, "font-weight": "bold", fill: "#172c50" }, box, value);' TO ct_html.
+  APPEND '      var lineHeight = 14, fontSize = 12, line = 0;' TO ct_html.
+  APPEND '      var valueWidth = value.length * size * charWidth;' TO ct_html.
+  APPEND '      while (name && pad + line * lineHeight + fontSize <= h - pad) {' TO ct_html.
+  APPEND '        var width = line === 0 ? available - valueWidth - pad : available;' TO ct_html.
+  APPEND '        var chars = Math.floor(width / (fontSize * charWidth));' TO ct_html.
+  APPEND '        var baseline = pad + line * lineHeight + fontSize * .8;' TO ct_html.
+  APPEND '        line++;' TO ct_html.
+  APPEND '        if (chars < 2) continue;' TO ct_html.
+  APPEND '        var last = pad + line * lineHeight + fontSize > h - pad;' TO ct_html.
+  APPEND '        var cut = chars;' TO ct_html.
+  APPEND '        if (!last && name.length > chars) {' TO ct_html.
+  APPEND '          var separator = Math.max(name.lastIndexOf("_", chars - 1), name.lastIndexOf("/", chars - 1));' TO ct_html.
+  APPEND '          if (separator >= chars / 2) cut = separator + 1;' TO ct_html.
+  APPEND '        }' TO ct_html.
+  APPEND '        var label = last && name.length > chars ? name.slice(0, chars - 1) + "…" : name.slice(0, cut);' TO ct_html.
+  APPEND '        svg("text", { x: pad, y: baseline, "font-size": fontSize, fill: "#172c50" }, box, label);' TO ct_html.
+  APPEND '        name = name.slice(cut);' TO ct_html.
+  APPEND '      }' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '    function drawUnit(unit, x, y, w, h) {' TO ct_html.
+  APPEND '      var rank = unit[key] / unitMax, fill = rank > .67 ? "#efb3a5" : rank > .33 ? "#f5db99" : "#c8e0cc";' TO ct_html.
+  APPEND '      tile(chart, unit, x, y, w, h, fill);' TO ct_html.
+  APPEND '    }' TO ct_html.
+  APPEND '    if (single) { layout(sorted(units), key, 0, 0, width, height, drawUnit); return; }' TO ct_html.
+  APPEND '    layout(sorted(selected), key, 0, 0, width, height, function (item, x, y, w, h) {' TO ct_html.
+  APPEND '      var header = Math.min(h, 21);' TO ct_html.
+  APPEND '      tile(chart, item, x, y, w, header, "#bdd7ee");' TO ct_html.
+  APPEND '      if (h <= header) return;' TO ct_html.
+  APPEND '      layout(sorted(item.units), key, x, y + header, w, h - header, drawUnit);' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  function refresh() {' TO ct_html.
+  APPEND '    var selected = objects.filter(function (item) { return item.choice.checked; });' TO ct_html.
+  APPEND '    objects.forEach(function (item) {' TO ct_html.
+  APPEND '      item.row.style.display = item.choice.checked ? "" : "none";' TO ct_html.
+  APPEND '      item.section.style.display = item.choice.checked && !showMap ? "" : "none";' TO ct_html.
+  APPEND '    });' TO ct_html.
+  APPEND '    byId("metrics-table-panel").style.display = showMap ? "none" : "";' TO ct_html.
+  APPEND '    map.style.display = showMap ? "" : "none";' TO ct_html.
+  APPEND '    indicator.parentNode.style.display = showMap ? "" : "none";' TO ct_html.
+  APPEND '    tableButton.setAttribute("aria-pressed", String(!showMap));' TO ct_html.
+  APPEND '    mapButton.setAttribute("aria-pressed", String(showMap));' TO ct_html.
+  APPEND '    if (total) totals(selected);' TO ct_html.
+  APPEND '    if (showMap) paint(selected);' TO ct_html.
+  APPEND '  }' TO ct_html.
+  APPEND '  tableButton.onclick = function () { showMap = false; refresh(); };' TO ct_html.
+  APPEND '  mapButton.onclick = function () { showMap = true; refresh(); };' TO ct_html.
+  APPEND '  indicator.onchange = refresh;' TO ct_html.
+  APPEND '  mapButton.disabled = !d.createElementNS;' TO ct_html.
+  APPEND '  refresh();' TO ct_html.
+  APPEND '}());' TO ct_html.
+  APPEND '</script>' TO ct_html.
+ENDMETHOD.
+
+
 METHOD html_object.
 
   CLEAR: e_has_units, es_summary, es_totals.
@@ -13598,7 +14013,21 @@ METHOD html_object.
   IF i_anchor IS INITIAL.
     APPEND |<h2>{ i_title }</h2>| TO ct_html.
   ELSE.
-    APPEND |<h2 id="{ i_anchor }">{ i_title }</h2>| TO ct_html.
+    APPEND |<div id="{ i_anchor }"| TO ct_html.
+    APPEND | data-col-10="{ CONV decfloat34( ls_tot-vol ) NUMBER = RAW }"| TO ct_html.
+    APPEND | data-col-12="{ CONV decfloat34( ls_tot-eff ) NUMBER = RAW }"| TO ct_html.
+    APPEND | data-col-13="{ CONV decfloat34( ls_tot-time_t ) NUMBER = RAW }"| TO ct_html.
+    APPEND | data-col-14="{ CONV decfloat34( ls_tot-bugs ) NUMBER = RAW }">| TO ct_html.
+    APPEND |<h2>{ i_title }</h2><div style="display:none">| TO ct_html.
+    LOOP AT ls_result-units INTO ls_u.
+      DATA(lv_unit_title) = ls_u-unit_name.
+      IF ls_u-unit_type = 'METHOD'.
+        split_unit_name( EXPORTING i_unit_name = ls_u-unit_name IMPORTING e_method = lv_unit_title ).
+      ENDIF.
+      APPEND |<span data-unit="{ escape( val = lv_unit_title format = cl_abap_format=>e_html_attr ) }"| TO ct_html.
+      APPEND | data-cc="{ ls_u-cyclomatic }" data-loc="{ ls_u-loc }" data-lloc="{ ls_u-lloc }" data-cloc="{ ls_u-cloc }"></span>| TO ct_html.
+    ENDLOOP.
+    APPEND '</div>' TO ct_html.
   ENDIF.
   APPEND |<p>Units analysed: <b>{ lines( ls_result-units ) }</b></p>| TO ct_html.
   APPEND |<p>Total Cyclomatic Complexity: <b>{ ls_tot-cc }</b>| TO ct_html.
@@ -13611,6 +14040,11 @@ METHOD html_object.
   APPEND |<p>LOC / LLOC / CLOC / CLOC%: | &&
          |<b>{ ls_tot-loc }</b> / <b>{ ls_tot-lloc }</b> / | TO ct_html.
   APPEND |<b>{ ls_tot-cloc }</b> / <b>{ lv_ratio }</b></p>| TO ct_html.
+
+  IF i_anchor = 'metrics-single'.
+    html_visual_toolbar( CHANGING ct_html = ct_html ).
+    APPEND '<div id="metrics-table-panel">' TO ct_html.
+  ENDIF.
 
   html_section( EXPORTING i_name = 'Total' it_rows = lt_total CHANGING ct_html = ct_html ).
 
@@ -13692,6 +14126,12 @@ METHOD html_object.
       it_rows    = lt_all
       i_numbered = abap_true
       CHANGING ct_html = ct_html ).
+  ENDIF.
+  IF i_anchor = 'metrics-single'.
+    APPEND '</div><div id="metrics-map" style="display:none"></div>' TO ct_html.
+  ENDIF.
+  IF i_anchor IS NOT INITIAL.
+    APPEND '</div>' TO ct_html.
   ENDIF.
 
 ENDMETHOD.
@@ -13810,8 +14250,14 @@ METHOD html_row.
          |<td class="{ lv_mic }">{ is_row-mi_rating }</td></tr>| TO ct_html.
 ENDMETHOD.
 METHOD html_section.
-  APPEND |<h3>{ i_name }</h3>| TO ct_html.
-  APPEND '<table>' TO ct_html.
+  IF i_name IS NOT INITIAL.
+    APPEND |<h3>{ i_name }</h3>| TO ct_html.
+  ENDIF.
+  IF i_id IS INITIAL.
+    APPEND '<table>' TO ct_html.
+  ELSE.
+    APPEND |<table id="{ i_id }">| TO ct_html.
+  ENDIF.
   IF i_numbered = abap_true.
     APPEND '<tr><th>№</th>' TO ct_html.
     APPEND '<th>Name</th><th>CC</th><th>Risk</th>' TO ct_html.
@@ -13827,7 +14273,8 @@ METHOD html_section.
   DATA lv_num TYPE i.
   LOOP AT it_rows INTO DATA(ls_row).
     lv_num = lv_num + 1.
-    IF ls_row-name CS 'TOTAL'.
+    IF ( i_id = 'metrics-objects' AND lv_num = lines( it_rows ) )
+      OR ( i_id IS INITIAL AND ls_row-name CS 'TOTAL' ).
       APPEND '<tr class="tot">' TO ct_html.
       IF i_numbered = abap_true.
         " numbered tables: (empty) | Name | CC | ...
@@ -14109,70 +14556,8 @@ CLASS ZCL_ACE_METRICS IMPLEMENTATION.
       CHECK lo_scan IS BOUND.
       CHECK lo_scan->statements IS NOT INITIAL.
 
-      TYPES: BEGIN OF ts_boundary,
-               stmt_from TYPE i,
-               stmt_to   TYPE i,
-               unit_type TYPE string,
-               unit_name TYPE string,
-               class     TYPE string,
-             END OF ts_boundary.
-      DATA lt_boundaries TYPE SORTED TABLE OF ts_boundary
-        WITH UNIQUE KEY stmt_from.
-      CLEAR lt_boundaries.
-
-      LOOP AT is_parse_data-tt_calls_line INTO DATA(ls_cl)
-        WHERE include  = <prog>-include
-          AND index    > 0
-          AND ( eventtype = 'METHOD'   OR eventtype = 'FORM'
-             OR eventtype = 'MODULE'   OR eventtype = 'FUNCTION' ).
-
-        CHECK ls_cl-index <> ls_cl-def_ind.
-        READ TABLE lt_boundaries WITH KEY stmt_from = ls_cl-index TRANSPORTING NO FIELDS.
-        CHECK sy-subrc <> 0.
-
-        DATA(lv_end_kw) = SWITCH string( ls_cl-eventtype
-          WHEN 'METHOD'   THEN 'ENDMETHOD'
-          WHEN 'FORM'     THEN 'ENDFORM'
-          WHEN 'MODULE'   THEN 'ENDMODULE'
-          WHEN 'FUNCTION' THEN 'ENDFUNCTION'
-          ELSE '' ).
-
-        DATA lv_stmt_to TYPE i VALUE 0.
-        LOOP AT <prog>-t_keywords INTO DATA(ls_kw)
-          WHERE index > ls_cl-index AND name = lv_end_kw.
-          lv_stmt_to = ls_kw-index.
-          EXIT.
-        ENDLOOP.
-        CHECK lv_stmt_to > 0.
-
-        INSERT VALUE ts_boundary(
-          stmt_from = ls_cl-index
-          stmt_to   = lv_stmt_to
-          unit_type = ls_cl-eventtype
-          unit_name = ls_cl-eventname
-          class     = ls_cl-class
-        ) INTO TABLE lt_boundaries.
-
-      ENDLOOP.
-
-      LOOP AT is_parse_data-t_events INTO DATA(ls_ev)
-        WHERE include    = <prog>-include
-          AND stmnt_from > 0
-          AND stmnt_to   > 0.
-
-        READ TABLE lt_boundaries WITH KEY stmt_from = ls_ev-stmnt_from TRANSPORTING NO FIELDS.
-        CHECK sy-subrc <> 0.
-
-        INSERT VALUE ts_boundary(
-          stmt_from = ls_ev-stmnt_from
-          stmt_to   = ls_ev-stmnt_to
-          unit_type = 'EVENT'
-          unit_name = ls_ev-name
-          class     = ''
-        ) INTO TABLE lt_boundaries.
-
-      ENDLOOP.
-
+      DATA(lt_boundaries) = unit_boundaries( is_parse_data = is_parse_data
+                                             is_prog       = <prog> ).
       CHECK lt_boundaries IS NOT INITIAL.
 
       " Build operand set ONCE per include, not per unit
@@ -14183,8 +14568,6 @@ CLASS ZCL_ACE_METRICS IMPLEMENTATION.
         i_unit_name   = ''
         i_class       = '' ).
 
-      DATA lv_first_row TYPE i.
-      DATA lv_last_row  TYPE i.
       DATA lt_dist_ops  TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line.
       DATA lt_dist_opd  TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line.
       " Class-level unique dictionaries: key = class~token
@@ -14193,10 +14576,6 @@ CLASS ZCL_ACE_METRICS IMPLEMENTATION.
              END OF ts_cls_tok.
       DATA lt_cls_ops TYPE HASHED TABLE OF ts_cls_tok WITH UNIQUE KEY cls_token.
       DATA lt_cls_opd TYPE HASHED TABLE OF ts_cls_tok WITH UNIQUE KEY cls_token.
-      DATA ls_stmt_f    LIKE LINE OF lo_scan->statements.
-      DATA ls_stmt_t    LIKE LINE OF lo_scan->statements.
-      DATA ls_tok_f     LIKE LINE OF lo_scan->tokens.
-      DATA ls_tok_t     LIKE LINE OF lo_scan->tokens.
       DATA ls_kw_tok    LIKE LINE OF lo_scan->tokens.
 
       LOOP AT lt_boundaries INTO DATA(ls_b).
@@ -14206,29 +14585,13 @@ CLASS ZCL_ACE_METRICS IMPLEMENTATION.
         ls_unit-program   = <prog>-program.
         ls_unit-include   = <prog>-include.
         ls_unit-unit_type = ls_b-unit_type.
-        ls_unit-unit_name = COND #(
-          WHEN ls_b-unit_type = 'METHOD' AND ls_b-class IS NOT INITIAL
-          THEN |{ ls_b-class }=>{ ls_b-unit_name }|
-          ELSE ls_b-unit_name ).
+        ls_unit-unit_name = ls_b-qname.
         ls_unit-cyclomatic = 1.
 
         CLEAR: lt_dist_ops, lt_dist_opd.
-        lv_first_row = 0.
-        lv_last_row  = 0.
 
-        CLEAR: ls_stmt_f, ls_stmt_t, ls_tok_f, ls_tok_t.
-        READ TABLE lo_scan->statements INDEX ls_b-stmt_from INTO ls_stmt_f.
-        IF sy-subrc = 0.
-          READ TABLE lo_scan->tokens INDEX ls_stmt_f-from INTO ls_tok_f.
-          IF sy-subrc = 0. lv_first_row = ls_tok_f-row. ENDIF.
-        ENDIF.
-        READ TABLE lo_scan->statements INDEX ls_b-stmt_to INTO ls_stmt_t.
-        IF sy-subrc = 0.
-          READ TABLE lo_scan->tokens INDEX ls_stmt_t-to INTO ls_tok_t.
-          IF sy-subrc = 0. lv_last_row = ls_tok_t-row. ENDIF.
-        ENDIF.
-        IF lv_last_row >= lv_first_row AND lv_first_row > 0.
-          ls_unit-loc = lv_last_row - lv_first_row + 1.
+        IF ls_b-line_to >= ls_b-line_from AND ls_b-line_from > 0.
+          ls_unit-loc = ls_b-line_to - ls_b-line_from + 1.
         ENDIF.
 
         LOOP AT lo_scan->statements ASSIGNING FIELD-SYMBOL(<stmt>)
@@ -14544,6 +14907,93 @@ CLASS ZCL_ACE_METRICS IMPLEMENTATION.
 
     ENDLOOP.
   ENDMETHOD.
+  METHOD unit_boundaries.
+
+    DATA(lo_scan) = is_prog-scan.
+    CHECK lo_scan IS BOUND.
+    CHECK lo_scan->statements IS NOT INITIAL.
+
+    LOOP AT is_parse_data-tt_calls_line INTO DATA(ls_cl)
+      WHERE include  = is_prog-include
+        AND index    > 0
+        AND ( eventtype = 'METHOD'   OR eventtype = 'FORM'
+           OR eventtype = 'MODULE'   OR eventtype = 'FUNCTION' ).
+
+      CHECK ls_cl-index <> ls_cl-def_ind.
+      READ TABLE rt_boundaries WITH KEY stmt_from = ls_cl-index TRANSPORTING NO FIELDS.
+      CHECK sy-subrc <> 0.
+
+      DATA(lv_end_kw) = SWITCH string( ls_cl-eventtype
+        WHEN 'METHOD'   THEN 'ENDMETHOD'
+        WHEN 'FORM'     THEN 'ENDFORM'
+        WHEN 'MODULE'   THEN 'ENDMODULE'
+        WHEN 'FUNCTION' THEN 'ENDFUNCTION'
+        ELSE '' ).
+
+      DATA lv_stmt_to TYPE i VALUE 0.
+      CLEAR lv_stmt_to.
+      LOOP AT is_prog-t_keywords INTO DATA(ls_kw)
+        WHERE index > ls_cl-index AND name = lv_end_kw.
+        lv_stmt_to = ls_kw-index.
+        EXIT.
+      ENDLOOP.
+      CHECK lv_stmt_to > 0.
+
+      INSERT VALUE ts_unit_boundary(
+        stmt_from = ls_cl-index
+        stmt_to   = lv_stmt_to
+        unit_type = ls_cl-eventtype
+        unit_name = ls_cl-eventname
+        class     = ls_cl-class
+      ) INTO TABLE rt_boundaries.
+
+    ENDLOOP.
+
+    LOOP AT is_parse_data-t_events INTO DATA(ls_ev)
+      WHERE include    = is_prog-include
+        AND stmnt_from > 0
+        AND stmnt_to   > 0.
+
+      READ TABLE rt_boundaries WITH KEY stmt_from = ls_ev-stmnt_from TRANSPORTING NO FIELDS.
+      CHECK sy-subrc <> 0.
+
+      INSERT VALUE ts_unit_boundary(
+        stmt_from = ls_ev-stmnt_from
+        stmt_to   = ls_ev-stmnt_to
+        unit_type = 'EVENT'
+        unit_name = ls_ev-name
+        class     = ''
+      ) INTO TABLE rt_boundaries.
+
+    ENDLOOP.
+
+    " The source lines the two statements sit on. The scan holds a row per
+    " token, so the unit starts where its opening statement's first token is
+    " and ends where the closing statement's last one is. The qualified name
+    " is composed here as well: it is what the metrics list shows and what
+    " anybody asking for one unit back has to name it by.
+    LOOP AT rt_boundaries ASSIGNING FIELD-SYMBOL(<ls_b>).
+      <ls_b>-qname = COND string(
+        WHEN <ls_b>-unit_type = 'METHOD' AND <ls_b>-class IS NOT INITIAL
+        THEN |{ <ls_b>-class }=>{ <ls_b>-unit_name }|
+        ELSE <ls_b>-unit_name ).
+      READ TABLE lo_scan->statements INDEX <ls_b>-stmt_from INTO DATA(ls_stmt_f).
+      IF sy-subrc = 0.
+        READ TABLE lo_scan->tokens INDEX ls_stmt_f-from INTO DATA(ls_tok_f).
+        IF sy-subrc = 0.
+          <ls_b>-line_from = ls_tok_f-row.
+        ENDIF.
+      ENDIF.
+      READ TABLE lo_scan->statements INDEX <ls_b>-stmt_to INTO DATA(ls_stmt_t).
+      IF sy-subrc = 0.
+        READ TABLE lo_scan->tokens INDEX ls_stmt_t-to INTO DATA(ls_tok_t).
+        IF sy-subrc = 0.
+          <ls_b>-line_to = ls_tok_t-row.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+
+  ENDMETHOD.
   METHOD is_branch_keyword.
     CASE i_kw.
       WHEN 'IF' OR 'ELSEIF' OR 'WHEN' OR 'CATCH'
@@ -14635,35 +15085,6 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       CLEAR zcl_ace=>i_mermaid_active.
     ENDIF.
   ENDMETHOD.
-  method FORMAT_NODE_LABEL.
-
-    CONSTANTS lc_br    TYPE string VALUE `<br/>`.
-    CONSTANTS lc_br_ph TYPE string VALUE `##BR##`.
-
-    " Effective max length: use parameter value, but treat 50 (old default) as 100
-    "DATA(lv_maxlen) = COND i( WHEN I_MAXLEN = 50 OR I_MAXLEN = 0 THEN 100 ELSE I_MAXLEN ).
-DATA(lv_maxlen) = 200.
-    RV_LABEL = I_CODE.
-
-    " Protect existing <br/> tags before any text transformations
-    REPLACE ALL OCCURRENCES OF lc_br IN RV_LABEL WITH lc_br_ph IN CHARACTER MODE.
-
-    " Truncate only if lv_maxlen > 0
-    IF lv_maxlen > 0 AND strlen( RV_LABEL ) > lv_maxlen.
-      RV_LABEL = RV_LABEL+0(lv_maxlen).
-    ENDIF.
-
-    REPLACE ALL OCCURRENCES OF `PERFORM`       IN RV_LABEL WITH `FORM`     IN CHARACTER MODE.
-    REPLACE ALL OCCURRENCES OF `CALL FUNCTION` IN RV_LABEL WITH `FUNCTION` IN CHARACTER MODE.
-    REPLACE ALL OCCURRENCES OF `CALL METHOD`   IN RV_LABEL WITH `METHOD`   IN CHARACTER MODE.
-    REPLACE ALL OCCURRENCES OF `-`             IN RV_LABEL WITH ` `        IN CHARACTER MODE.
-    REPLACE ALL OCCURRENCES OF ` `             IN RV_LABEL WITH `&nbsp;`   IN CHARACTER MODE.
-
-    " Restore <br/> tags
-    REPLACE ALL OCCURRENCES OF lc_br_ph IN RV_LABEL WITH lc_br IN CHARACTER MODE.
-
-  endmethod.
-
   METHOD class_map.
 
     TYPES: BEGIN OF lty_meth,
@@ -14830,9 +15251,9 @@ DATA(lv_maxlen) = 200.
     " methods that actually occur in the traced flow — not every method that
     " exists in the source. Falls back to all methods if no flow was traced.
     IF ( lv_focus IS NOT INITIAL OR lv_focus_prog IS NOT INITIAL )
-       AND mo_viewer->mt_steps IS NOT INITIAL.
+       AND mo_viewer->mo_window->mt_steps IS NOT INITIAL.
       DATA lt_flow_meth TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line.
-      LOOP AT mo_viewer->mt_steps INTO DATA(ls_fstep)
+      LOOP AT mo_viewer->mo_window->mt_steps INTO DATA(ls_fstep)
         WHERE eventtype = 'METHOD' AND eventname IS NOT INITIAL.
         INSERT |{ to_upper( ls_fstep-class ) }\t{ to_upper( ls_fstep-eventname ) }|
           INTO TABLE lt_flow_meth.
@@ -15086,19 +15507,19 @@ DATA(lv_maxlen) = 200.
 
       IF mv_all_methods = abap_false AND lt_pkg_root_prog IS NOT INITIAL.
         DATA(lv_old_depth) = lo_win->m_hist_depth.
-        DATA(lt_old_steps) = mo_viewer->mt_steps.
-        DATA(lv_old_step)  = mo_viewer->m_step.
+        DATA(lt_old_steps) = mo_viewer->mo_window->mt_steps.
+        DATA(lv_old_step)  = mo_viewer->mo_window->m_step.
         DATA(lt_old_stack) = lo_win->mt_stack.
         DATA(lt_old_calls) = lo_win->mt_calls.
 
         LOOP AT lt_pkg_root_prog INTO DATA(lv_root_prog).
-          CLEAR: mo_viewer->mt_steps, mo_viewer->m_step, lo_win->mt_stack, lo_win->mt_calls, lt_call_stack.
+          CLEAR: mo_viewer->mo_window->mt_steps, mo_viewer->mo_window->m_step, lo_win->mt_stack, lo_win->mt_calls, lt_call_stack.
           zcl_ace_source_parser=>code_execution_scanner(
             i_program = lv_root_prog
             i_include = lv_root_prog
-            io_debugger = mo_viewer ).
+            io_walk = mo_viewer->mo_window ).
 
-          LOOP AT mo_viewer->mt_steps INTO DATA(ls_flow_step).
+          LOOP AT mo_viewer->mo_window->mt_steps INTO DATA(ls_flow_step).
             DATA(lv_flow_node) = ``.
             IF ls_flow_step-eventtype = 'METHOD' AND ls_flow_step-class IS NOT INITIAL.
               DATA(lv_step_class) = to_upper( CONV string( ls_flow_step-class ) ).
@@ -15136,8 +15557,8 @@ DATA(lv_maxlen) = 200.
         ENDLOOP.
 
         lo_win->m_hist_depth = lv_old_depth.
-        mo_viewer->mt_steps = lt_old_steps.
-        mo_viewer->m_step   = lv_old_step.
+        mo_viewer->mo_window->mt_steps = lt_old_steps.
+        mo_viewer->mo_window->m_step   = lv_old_step.
         lo_win->mt_stack    = lt_old_stack.
         lo_win->mt_calls    = lt_old_calls.
         IF lt_flow_edge IS NOT INITIAL.
@@ -15297,7 +15718,7 @@ DATA(lv_maxlen) = 200.
         lv_node_label = COND string( WHEN ls_meth-disp_name IS NOT INITIAL THEN ls_meth-disp_name
                                       WHEN ls_meth-name IS NOT INITIAL THEN ls_meth-name
                                       ELSE ls_meth-node_id ).
-        lv_node_label = clean_label( replace( val = lv_node_label sub = `~` with = `-` ) ).
+        lv_node_label = zcl_ace_flow=>clean_label( replace( val = lv_node_label sub = `~` with = `-` ) ).
         mm_string = |{ mm_string }  { ls_meth-node_id }["{ lv_node_label }"]:::prog\n|.
       ENDLOOP.
       LOOP AT lt_cls INTO lv_cls.
@@ -15310,7 +15731,7 @@ DATA(lv_maxlen) = 200.
           lv_node_label = COND string( WHEN ls_meth-disp_name IS NOT INITIAL THEN ls_meth-disp_name
                                         WHEN ls_meth-name IS NOT INITIAL THEN ls_meth-name
                                         ELSE ls_meth-node_id ).
-          lv_node_label = clean_label( replace( val = lv_node_label sub = `~` with = `-` ) ).
+          lv_node_label = zcl_ace_flow=>clean_label( replace( val = lv_node_label sub = `~` with = `-` ) ).
           mm_string = |{ mm_string }  { ls_meth-node_id }["{ lv_node_label }"]:::cls\n|.
         ENDLOOP.
       ENDLOOP.
@@ -15333,7 +15754,7 @@ DATA(lv_maxlen) = 200.
           DATA(lv_node_label2) = COND string( WHEN ls_meth-disp_name IS NOT INITIAL THEN ls_meth-disp_name
                                               WHEN ls_meth-name IS NOT INITIAL THEN ls_meth-name
                                               ELSE ls_meth-node_id ).
-          lv_node_label2 = clean_label( replace( val = lv_node_label2 sub = `~` with = `-` ) ).
+          lv_node_label2 = zcl_ace_flow=>clean_label( replace( val = lv_node_label2 sub = `~` with = `-` ) ).
           mm_string = |{ mm_string }    { ls_meth-node_id }["{ lv_node_label2 }"]\n|.
         ENDLOOP.
         mm_string = |{ mm_string }  end\n|.
@@ -15649,16 +16070,6 @@ DATA(lv_maxlen) = 200.
       ENDTRY.
 
   endmethod.
-  method CLEAN_LABEL.
-    rv_text = i_text.
-    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>newline        IN rv_text WITH ` `.
-    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf          IN rv_text WITH ` `.
-    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>horizontal_tab IN rv_text WITH ` `.
-    " bare CR (first byte of CR_LF) if it survived on its own
-    DATA(lv_cr) = substring( val = cl_abap_char_utilities=>cr_lf off = 0 len = 1 ).
-    REPLACE ALL OCCURRENCES OF lv_cr IN rv_text WITH ` `.
-    CONDENSE rv_text.
-  endmethod.
   method ADD_CLICK_DIRECTIVES.
     rv_mm_string = i_mm_string.
     CHECK mt_node_map IS NOT INITIAL.
@@ -15894,48 +16305,11 @@ DATA(lv_maxlen) = 200.
   endmethod.
   METHOD steps_flow.
 
-    TYPES: BEGIN OF lty_entity,
-             include   TYPE string,
-             class     TYPE string,
-             event     TYPE string,
-             name      TYPE string,
-             style     TYPE string,
-             eventname TYPE string,   " raw method/form/function name for binding lookup
-           END OF lty_entity,
-           BEGIN OF t_ind,
-             from TYPE i,
-             to   TYPE i,
-           END OF t_ind,
-           BEGIN OF t_stack_entry,
-             stacklevel TYPE i,
-             entity_idx TYPE i,    " index of the node in the entities table
-             name       TYPE string,
-           END OF t_stack_entry.
+    " Only the calculated path, when it is asked for. That filter needs the
+    " viewer - the code flow is its own walk - so it stays here, and what goes
+    " down to the drawing is a step table that is already what it should draw.
+    DATA(lt_steps) = CONV tt_flow_steps( mo_viewer->mo_window->mt_steps ).
 
-    CONSTANTS: c_style_event    TYPE string VALUE 'event',
-               c_style_method   TYPE string VALUE 'method',
-               c_style_form     TYPE string VALUE 'form',
-               c_style_constr   TYPE string VALUE 'constr',
-               c_style_enh      TYPE string VALUE 'enh',
-               c_style_function TYPE string VALUE 'func'.
-
-    DATA: mm_string    TYPE string,
-          entities     TYPE TABLE OF lty_entity,
-          entity       TYPE lty_entity,
-          ind          TYPE t_ind,
-          indexes      TYPE TABLE OF t_ind,
-          ids_event    TYPE TABLE OF string,
-          ids_method   TYPE TABLE OF string,
-          ids_form     TYPE TABLE OF string,
-          ids_constr   TYPE TABLE OF string,
-          ids_enh      TYPE TABLE OF string,
-          ids_function TYPE TABLE OF string,
-          call_stack   TYPE TABLE OF t_stack_entry.
-
-    DATA(copy) = mo_viewer->mt_steps.
-    CLEAR mt_node_map.
-
-    " Filter steps to only calculated ones when requested
     IF i_calc_path = abap_true.
       DATA(lt_flow) = mo_viewer->get_code_flow( i_calc_path = abap_true ).
       DATA lt_active_ev TYPE TABLE OF string WITH EMPTY KEY.
@@ -15945,273 +16319,29 @@ DATA(lv_maxlen) = 200.
           APPEND ls_fl-ev_name TO lt_active_ev.
         ENDIF.
       ENDLOOP.
-      DATA lt_copy_filt LIKE copy.
-      LOOP AT copy INTO DATA(ls_cp_filt).
-        READ TABLE lt_active_ev WITH KEY table_line = ls_cp_filt-eventname TRANSPORTING NO FIELDS.
+      DATA lt_kept LIKE lt_steps.
+      LOOP AT lt_steps INTO DATA(ls_step).
+        READ TABLE lt_active_ev WITH KEY table_line = ls_step-eventname TRANSPORTING NO FIELDS.
         IF sy-subrc = 0.
-          APPEND ls_cp_filt TO lt_copy_filt.
+          APPEND ls_step TO lt_kept.
         ENDIF.
       ENDLOOP.
-      copy = lt_copy_filt.
+      lt_steps = lt_kept.
     ENDIF.
 
-    " Toggle OFF (default) → aggregate the flow to program/class blocks;
-    " Toggle ON ("All Blocks") → keep event/form/method-level detail.
-    DATA(lv_agg) = xsdbool( mv_all_methods = abap_false ).
+    DATA lv_mm TYPE string.
+    zcl_ace_flow=>build_steps_flow(
+      EXPORTING it_steps      = lt_steps
+                i_direction   = i_direction
+                i_with_params = i_with_params
+                i_all_methods = mv_all_methods
+                i_type        = mv_type
+                i_focus       = mo_viewer->mv_cmap_focus
+      IMPORTING et_node_map   = mt_node_map
+      CHANGING  cs_parse_data = mo_viewer->mo_window->ms_sources
+      RECEIVING rv_mm         = lv_mm ).
 
-    " ── Step 1: collect unique nodes ────────────────────────────────
-    LOOP AT copy ASSIGNING FIELD-SYMBOL(<copy>).
-      entity-event     = <copy>-eventtype.
-      entity-eventname = <copy>-eventname.   " save raw name before overwrite below
-
-      IF lv_agg = abap_true.
-        " Collapse to the owning class (methods) or program (everything else).
-        " Never emit an empty label — mermaid rejects `id("")` and the whole
-        " diagram fails to parse; fall back to include / eventname / '?'.
-        IF <copy>-eventtype = 'METHOD' AND <copy>-class IS NOT INITIAL.
-          DATA(lv_agg_lbl) = CONV string( <copy>-class ).
-          entity-style = c_style_method.
-        ELSE.
-          lv_agg_lbl = COND string(
-            WHEN <copy>-program   IS NOT INITIAL THEN CONV string( <copy>-program )
-            WHEN <copy>-class     IS NOT INITIAL THEN <copy>-class
-            WHEN <copy>-include   IS NOT INITIAL THEN CONV string( <copy>-include )
-            WHEN <copy>-eventname IS NOT INITIAL THEN <copy>-eventname
-            ELSE '?' ).
-          entity-style = c_style_event.
-        ENDIF.
-        entity-name  = |"{ lv_agg_lbl }"|.
-        entity-class = lv_agg_lbl.
-        <copy>-eventname = entity-name.
-        entity-include   = ''.   " collapse across includes of the same unit
-
-      ELSEIF <copy>-eventtype = 'METHOD'.
-        READ TABLE mo_viewer->mo_window->ms_sources-tt_calls_line
-          WITH KEY include   = <copy>-include
-                   eventtype = 'METHOD'
-                   eventname = <copy>-eventname
-                   class     = <copy>-class
-          INTO DATA(call_line).
-        entity-name  = |"{ call_line-class }->{ <copy>-eventname }"|.
-        entity-style = COND string(
-          WHEN <copy>-eventname = 'CONSTRUCTOR' OR <copy>-eventname = 'CLASS_CONSTRUCTOR'
-          THEN c_style_constr ELSE c_style_method ).
-        <copy>-eventname = entity-name.
-        entity-include = <copy>-include.
-        entity-class   = <copy>-class.
-
-      ELSE.
-        entity-name = SWITCH string( <copy>-eventtype
-          WHEN 'FUNCTION'    THEN |"FUNCTION:{ <copy>-eventname }"|
-          WHEN 'SCREEN'      THEN |"CALL SCREEN { <copy>-eventname }"|
-          WHEN 'MODULE'      THEN |"MODULE { <copy>-eventname }"|
-          WHEN 'FORM'        THEN |"FORM { <copy>-eventname }"|
-          WHEN 'ENHANCEMENT' THEN |"ENH { <copy>-eventname }"|
-          ELSE                    |"{ <copy>-program }:{ <copy>-eventname }"| ).
-        entity-style = SWITCH string( <copy>-eventtype
-          WHEN 'FUNCTION'    THEN c_style_function
-          WHEN 'FORM'        THEN c_style_form
-          WHEN 'ENHANCEMENT' THEN c_style_enh
-          WHEN 'MODULE'      THEN c_style_form
-          ELSE                    c_style_event ).
-        <copy>-eventname   = entity-name.
-        entity-include = <copy>-include.
-        entity-class   = <copy>-class.
-      ENDIF.
-
-      READ TABLE entities
-        WITH KEY include = entity-include class = entity-class name = entity-name
-        TRANSPORTING NO FIELDS.
-      IF sy-subrc <> 0.
-        APPEND entity TO entities.
-        DATA(lv_node_id) = |{ lines( entities ) }|.
-        CASE entity-style.
-          WHEN c_style_event.    APPEND lv_node_id TO ids_event.
-          WHEN c_style_method.   APPEND lv_node_id TO ids_method.
-          WHEN c_style_form.     APPEND lv_node_id TO ids_form.
-          WHEN c_style_constr.   APPEND lv_node_id TO ids_constr.
-          WHEN c_style_enh.      APPEND lv_node_id TO ids_enh.
-          WHEN c_style_function. APPEND lv_node_id TO ids_function.
-        ENDCASE.
-        " Remember the real source unit behind this node for click navigation
-        " (use the raw step values, not the aggregated label).
-        APPEND VALUE ts_node_map( node_id = lv_node_id
-                                  class   = <copy>-class
-                                  event   = entity-event
-                                  name    = entity-eventname
-                                  include = <copy>-include ) TO mt_node_map.
-      ENDIF.
-    ENDLOOP.
-
-    mm_string = |graph { COND string( WHEN i_direction IS NOT INITIAL THEN i_direction ELSE 'TD' ) }\n |.
-
-    " ── Step 2: declare every node explicitly ──────────────────────
-    DATA(lv_idx) = 0.
-    LOOP AT entities INTO entity.
-      lv_idx = lv_idx + 1.
-      " Strip control chars, then guard against an empty label `id("")`
-      " — both break mermaid parsing.
-      DATA(lv_lbl) = clean_label( entity-name ).
-      IF lv_lbl IS INITIAL OR lv_lbl = `""` OR lv_lbl = `" "`.
-        lv_lbl = `"?"`.
-      ENDIF.
-      mm_string = |{ mm_string }{ lv_idx }({ lv_lbl })\n|.
-    ENDLOOP.
-
-    " ── Step 3: draw the arrows from an explicit call stack ────────
-    " call_stack holds one node per level.
-    " When a step arrives with stacklevel = N:
-    "   - caller = the node held at level N-1
-    "   - draw caller → current node (unless already drawn)
-    "   - update the stack: level N now holds the current node
-
-    DATA lv_prev_stack TYPE i.
-
-    LOOP AT copy INTO DATA(step2).
-
-      READ TABLE entities
-        WITH KEY name = step2-eventname
-        TRANSPORTING NO FIELDS.
-      DATA(lv_cur_idx) = sy-tabix.
-
-      DATA(lv_level) = step2-stacklevel.
-
-      " Find the caller — the call_stack node at level lv_level - 1
-      IF lv_level > 1.
-        READ TABLE call_stack
-          WITH KEY stacklevel = lv_level - 1
-          INTO DATA(ls_caller).
-        IF sy-subrc = 0 AND ls_caller-entity_idx <> lv_cur_idx.
-          " Draw edge only if not yet drawn
-          ind-from = ls_caller-entity_idx.
-          ind-to   = lv_cur_idx.
-          READ TABLE indexes WITH KEY from = ind-from to = ind-to TRANSPORTING NO FIELDS.
-          IF sy-subrc <> 0.
-            DATA(lv_edge_label) = ``.
-
-            IF i_with_params = abap_true.
-              " Look up parameter bindings: search caller's keywords for a call to callee
-              DATA(ls_caller_ent) = entities[ ind-from ].
-              DATA(ls_callee_ent) = entities[ ind-to ].
-              READ TABLE mo_viewer->mo_window->ms_sources-tt_progs
-                WITH KEY include = ls_caller_ent-include
-                INTO DATA(ls_prog_wp).
-              IF sy-subrc = 0.
-                LOOP AT ls_prog_wp-t_keywords INTO DATA(ls_kw_wp).
-                  LOOP AT ls_kw_wp-tt_calls INTO DATA(ls_call_wp)
-                    WHERE name  = ls_callee_ent-eventname
-                      AND class = ls_callee_ent-class.
-                    LOOP AT ls_call_wp-bindings INTO DATA(ls_bind_wp).
-                      IF lv_edge_label IS INITIAL.
-                        lv_edge_label = |{ ls_bind_wp-inner }={ ls_bind_wp-outer }|.
-                      ELSE.
-                        lv_edge_label = |{ lv_edge_label }<br/>{ ls_bind_wp-inner }={ ls_bind_wp-outer }|.
-                      ENDIF.
-                    ENDLOOP.
-                    IF lv_edge_label IS NOT INITIAL. EXIT. ENDIF.
-                  ENDLOOP.
-                  IF lv_edge_label IS NOT INITIAL. EXIT. ENDIF.
-                ENDLOOP.
-              ENDIF.
-            ENDIF.
-
-            IF lv_edge_label IS NOT INITIAL.
-              DATA(lv_el_fmt) = format_node_label( i_code = lv_edge_label i_maxlen = 0 ).
-              mm_string = |{ mm_string }{ ind-from } -->\|"{ lv_el_fmt }"\|{ ind-to }\n|.
-            ELSE.
-              mm_string = |{ mm_string }{ ind-from } --> { ind-to }\n|.
-            ENDIF.
-            APPEND ind TO indexes.
-          ENDIF.
-        ENDIF.
-      ENDIF.
-
-      " Update the stack: drop every level >= lv_level, then push the current one
-      DELETE call_stack WHERE stacklevel >= lv_level.
-      APPEND VALUE t_stack_entry(
-        stacklevel = lv_level
-        entity_idx = lv_cur_idx
-        name       = step2-eventname
-      ) TO call_stack.
-
-      lv_prev_stack = lv_level.
-    ENDLOOP.
-
-    " ── Step 4: styles ──────────────────────────────────────────────
-    IF mv_type = 'CMAP' AND mo_viewer->mv_cmap_focus IS NOT INITIAL.
-      DATA(lv_enrich_from) = 0.
-      LOOP AT entities INTO DATA(ls_enrich_src).
-        lv_enrich_from = lv_enrich_from + 1.
-        CHECK ls_enrich_src-style = c_style_method.
-        READ TABLE mo_viewer->mo_window->ms_sources-tt_calls_line
-          WITH KEY include   = ls_enrich_src-include
-                   eventtype = 'METHOD'
-                   eventname = ls_enrich_src-eventname
-                   class     = ls_enrich_src-class
-          INTO DATA(ls_enrich_line).
-        CHECK sy-subrc = 0.
-        READ TABLE mo_viewer->mo_window->ms_sources-tt_progs
-          WITH KEY include = ls_enrich_line-include
-          INTO DATA(ls_enrich_prog).
-        CHECK sy-subrc = 0.
-
-        LOOP AT ls_enrich_prog-t_keywords INTO DATA(ls_enrich_kw)
-          WHERE index >= ls_enrich_line-index AND index <= ls_enrich_line-end_idx.
-          IF ls_enrich_kw-calls_parsed = abap_false.
-            zcl_ace_parser=>parse_tokens(
-              EXPORTING
-                i_program  = CONV #( ls_enrich_kw-program )
-                i_include  = CONV #( ls_enrich_kw-include )
-                i_stmt_idx = ls_enrich_kw-index
-                i_class    = ls_enrich_src-class
-                i_evtype   = 'METHOD'
-                i_ev_name  = ls_enrich_src-eventname
-              CHANGING
-                cs_source  = mo_viewer->mo_window->ms_sources ).
-            READ TABLE ls_enrich_prog-t_keywords WITH KEY index = ls_enrich_kw-index INTO ls_enrich_kw.
-          ENDIF.
-
-          LOOP AT ls_enrich_kw-tt_calls INTO DATA(ls_enrich_call)
-            WHERE event = 'METHOD' AND name IS NOT INITIAL.
-            DATA(lv_enrich_to) = 0.
-            LOOP AT entities INTO DATA(ls_enrich_tgt).
-              CHECK ls_enrich_tgt-style = c_style_method
-                AND ls_enrich_tgt-eventname = ls_enrich_call-name.
-              IF ls_enrich_call-class IS NOT INITIAL
-                 AND to_upper( ls_enrich_tgt-class ) <> to_upper( CONV string( ls_enrich_call-class ) ).
-                CONTINUE.
-              ENDIF.
-              lv_enrich_to = sy-tabix.
-              EXIT.
-            ENDLOOP.
-            CHECK lv_enrich_to > 0 AND lv_enrich_to <> lv_enrich_from.
-            READ TABLE indexes WITH KEY from = lv_enrich_from to = lv_enrich_to TRANSPORTING NO FIELDS.
-            IF sy-subrc <> 0.
-              mm_string = |{ mm_string }{ lv_enrich_from } -.-> { lv_enrich_to }\n|.
-              APPEND VALUE #( from = lv_enrich_from to = lv_enrich_to ) TO indexes.
-            ENDIF.
-          ENDLOOP.
-        ENDLOOP.
-      ENDLOOP.
-    ENDIF.
-
-    mm_string = |{ mm_string } classDef event    fill:#FFE0B2,stroke:#E65100\n|.
-    mm_string = |{ mm_string } classDef method   fill:#BBDEFB,stroke:#1565C0\n|.
-    mm_string = |{ mm_string } classDef form     fill:#EEEEEE,stroke:#616161\n|.
-    mm_string = |{ mm_string } classDef constr   fill:#E1BEE7,stroke:#6A1B9A\n|.
-    mm_string = |{ mm_string } classDef enh      fill:#FCE4EC,stroke:#AD1457\n|.
-    mm_string = |{ mm_string } classDef func     fill:#C8E6C9,stroke:#2E7D32\n|.
-
-    DATA(lv_ids) = ``.
-    IF ids_event    IS NOT INITIAL. CONCATENATE LINES OF ids_event    INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } event\n|.    ENDIF.
-    IF ids_method   IS NOT INITIAL. CONCATENATE LINES OF ids_method   INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } method\n|.   ENDIF.
-    IF ids_form     IS NOT INITIAL. CONCATENATE LINES OF ids_form     INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } form\n|.     ENDIF.
-    IF ids_constr   IS NOT INITIAL. CONCATENATE LINES OF ids_constr   INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } constr\n|.   ENDIF.
-    IF ids_enh      IS NOT INITIAL. CONCATENATE LINES OF ids_enh      INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } enh\n|.      ENDIF.
-    IF ids_function IS NOT INITIAL. CONCATENATE LINES OF ids_function INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } func\n|.     ENDIF.
-
-    mm_string = |{ mm_string }\n|.
-    open_mermaid( mm_string ).
+    open_mermaid( lv_mm ).
 
   ENDMETHOD.
 ENDCLASS.
@@ -16386,6 +16516,352 @@ CLASS ZCL_ACE_HTML_VIEWER IMPLEMENTATION.
       mo_html->show_url( url = lv_url ).
       cl_gui_cfw=>flush( ).
   endmethod.
+ENDCLASS.
+
+CLASS zcl_ace_flow IMPLEMENTATION.
+
+  METHOD build_steps_flow.
+
+    TYPES: BEGIN OF lty_entity,
+             include   TYPE string,
+             class     TYPE string,
+             event     TYPE string,
+             name      TYPE string,
+             style     TYPE string,
+             eventname TYPE string,   " raw method/form/function name for binding lookup
+           END OF lty_entity,
+           BEGIN OF t_ind,
+             from TYPE i,
+             to   TYPE i,
+           END OF t_ind,
+           BEGIN OF t_stack_entry,
+             stacklevel TYPE i,
+             entity_idx TYPE i,    " index of the node in the entities table
+             name       TYPE string,
+           END OF t_stack_entry.
+
+    CONSTANTS: c_style_event    TYPE string VALUE 'event',
+               c_style_method   TYPE string VALUE 'method',
+               c_style_form     TYPE string VALUE 'form',
+               c_style_constr   TYPE string VALUE 'constr',
+               c_style_enh      TYPE string VALUE 'enh',
+               c_style_function TYPE string VALUE 'func'.
+
+    DATA: mm_string    TYPE string,
+          entities     TYPE TABLE OF lty_entity,
+          entity       TYPE lty_entity,
+          ind          TYPE t_ind,
+          indexes      TYPE TABLE OF t_ind,
+          ids_event    TYPE TABLE OF string,
+          ids_method   TYPE TABLE OF string,
+          ids_form     TYPE TABLE OF string,
+          ids_constr   TYPE TABLE OF string,
+          ids_enh      TYPE TABLE OF string,
+          ids_function TYPE TABLE OF string,
+          call_stack   TYPE TABLE OF t_stack_entry.
+
+    DATA(copy) = it_steps.
+    CLEAR et_node_map.
+    " Toggle OFF (default) → aggregate the flow to program/class blocks;
+    " Toggle ON ("All Blocks") → keep event/form/method-level detail.
+    DATA(lv_agg) = xsdbool( i_all_methods = abap_false ).
+
+    " ── Step 1: collect unique nodes ────────────────────────────────
+    LOOP AT copy ASSIGNING FIELD-SYMBOL(<copy>).
+      entity-event     = <copy>-eventtype.
+      entity-eventname = <copy>-eventname.   " save raw name before overwrite below
+
+      IF lv_agg = abap_true.
+        " Collapse to the owning class (methods) or program (everything else).
+        " Never emit an empty label — mermaid rejects `id("")` and the whole
+        " diagram fails to parse; fall back to include / eventname / '?'.
+        IF <copy>-eventtype = 'METHOD' AND <copy>-class IS NOT INITIAL.
+          DATA(lv_agg_lbl) = CONV string( <copy>-class ).
+          entity-style = c_style_method.
+        ELSE.
+          lv_agg_lbl = COND string(
+            WHEN <copy>-program   IS NOT INITIAL THEN CONV string( <copy>-program )
+            WHEN <copy>-class     IS NOT INITIAL THEN <copy>-class
+            WHEN <copy>-include   IS NOT INITIAL THEN CONV string( <copy>-include )
+            WHEN <copy>-eventname IS NOT INITIAL THEN <copy>-eventname
+            ELSE '?' ).
+          entity-style = c_style_event.
+        ENDIF.
+        entity-name  = |"{ lv_agg_lbl }"|.
+        entity-class = lv_agg_lbl.
+        <copy>-eventname = entity-name.
+        entity-include   = ''.   " collapse across includes of the same unit
+
+      ELSEIF <copy>-eventtype = 'METHOD'.
+        READ TABLE cs_parse_data-tt_calls_line
+          WITH KEY include   = <copy>-include
+                   eventtype = 'METHOD'
+                   eventname = <copy>-eventname
+                   class     = <copy>-class
+          INTO DATA(call_line).
+        entity-name  = |"{ call_line-class }->{ <copy>-eventname }"|.
+        entity-style = COND string(
+          WHEN <copy>-eventname = 'CONSTRUCTOR' OR <copy>-eventname = 'CLASS_CONSTRUCTOR'
+          THEN c_style_constr ELSE c_style_method ).
+        <copy>-eventname = entity-name.
+        entity-include = <copy>-include.
+        entity-class   = <copy>-class.
+
+      ELSE.
+        entity-name = SWITCH string( <copy>-eventtype
+          WHEN 'FUNCTION'    THEN |"FUNCTION:{ <copy>-eventname }"|
+          WHEN 'SCREEN'      THEN |"CALL SCREEN { <copy>-eventname }"|
+          WHEN 'MODULE'      THEN |"MODULE { <copy>-eventname }"|
+          WHEN 'FORM'        THEN |"FORM { <copy>-eventname }"|
+          WHEN 'ENHANCEMENT' THEN |"ENH { <copy>-eventname }"|
+          ELSE                    |"{ <copy>-program }:{ <copy>-eventname }"| ).
+        entity-style = SWITCH string( <copy>-eventtype
+          WHEN 'FUNCTION'    THEN c_style_function
+          WHEN 'FORM'        THEN c_style_form
+          WHEN 'ENHANCEMENT' THEN c_style_enh
+          WHEN 'MODULE'      THEN c_style_form
+          ELSE                    c_style_event ).
+        <copy>-eventname   = entity-name.
+        entity-include = <copy>-include.
+        entity-class   = <copy>-class.
+      ENDIF.
+
+      READ TABLE entities
+        WITH KEY include = entity-include class = entity-class name = entity-name
+        TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND entity TO entities.
+        DATA(lv_node_id) = |{ lines( entities ) }|.
+        CASE entity-style.
+          WHEN c_style_event.    APPEND lv_node_id TO ids_event.
+          WHEN c_style_method.   APPEND lv_node_id TO ids_method.
+          WHEN c_style_form.     APPEND lv_node_id TO ids_form.
+          WHEN c_style_constr.   APPEND lv_node_id TO ids_constr.
+          WHEN c_style_enh.      APPEND lv_node_id TO ids_enh.
+          WHEN c_style_function. APPEND lv_node_id TO ids_function.
+        ENDCASE.
+        " Remember the real source unit behind this node for click navigation
+        " (use the raw step values, not the aggregated label).
+        APPEND VALUE ts_node_map( node_id = lv_node_id
+                                  class   = <copy>-class
+                                  event   = entity-event
+                                  name    = entity-eventname
+                                  include = <copy>-include ) TO et_node_map.
+      ENDIF.
+    ENDLOOP.
+
+    mm_string = |graph { COND string( WHEN i_direction IS NOT INITIAL THEN i_direction ELSE 'TD' ) }\n |.
+
+    " ── Step 2: declare every node explicitly ──────────────────────
+    DATA(lv_idx) = 0.
+    LOOP AT entities INTO entity.
+      lv_idx = lv_idx + 1.
+      " Strip control chars, then guard against an empty label `id("")`
+      " — both break mermaid parsing.
+      DATA(lv_lbl) = clean_label( entity-name ).
+      IF lv_lbl IS INITIAL OR lv_lbl = `""` OR lv_lbl = `" "`.
+        lv_lbl = `"?"`.
+      ENDIF.
+      mm_string = |{ mm_string }{ lv_idx }({ lv_lbl })\n|.
+    ENDLOOP.
+
+    " ── Step 3: draw the arrows from an explicit call stack ────────
+    " call_stack holds one node per level.
+    " When a step arrives with stacklevel = N:
+    "   - caller = the node held at level N-1
+    "   - draw caller → current node (unless already drawn)
+    "   - update the stack: level N now holds the current node
+
+    DATA lv_prev_stack TYPE i.
+
+    LOOP AT copy INTO DATA(step2).
+
+      READ TABLE entities
+        WITH KEY name = step2-eventname
+        TRANSPORTING NO FIELDS.
+      DATA(lv_cur_idx) = sy-tabix.
+
+      DATA(lv_level) = step2-stacklevel.
+
+      " Find the caller — the call_stack node at level lv_level - 1
+      IF lv_level > 1.
+        READ TABLE call_stack
+          WITH KEY stacklevel = lv_level - 1
+          INTO DATA(ls_caller).
+        IF sy-subrc = 0 AND ls_caller-entity_idx <> lv_cur_idx.
+          " Draw edge only if not yet drawn
+          ind-from = ls_caller-entity_idx.
+          ind-to   = lv_cur_idx.
+          READ TABLE indexes WITH KEY from = ind-from to = ind-to TRANSPORTING NO FIELDS.
+          IF sy-subrc <> 0.
+            DATA(lv_edge_label) = ``.
+
+            IF i_with_params = abap_true.
+              " Look up parameter bindings: search caller's keywords for a call to callee
+              DATA(ls_caller_ent) = entities[ ind-from ].
+              DATA(ls_callee_ent) = entities[ ind-to ].
+              READ TABLE cs_parse_data-tt_progs
+                WITH KEY include = ls_caller_ent-include
+                INTO DATA(ls_prog_wp).
+              IF sy-subrc = 0.
+                LOOP AT ls_prog_wp-t_keywords INTO DATA(ls_kw_wp).
+                  LOOP AT ls_kw_wp-tt_calls INTO DATA(ls_call_wp)
+                    WHERE name  = ls_callee_ent-eventname
+                      AND class = ls_callee_ent-class.
+                    LOOP AT ls_call_wp-bindings INTO DATA(ls_bind_wp).
+                      IF lv_edge_label IS INITIAL.
+                        lv_edge_label = |{ ls_bind_wp-inner }={ ls_bind_wp-outer }|.
+                      ELSE.
+                        lv_edge_label = |{ lv_edge_label }<br/>{ ls_bind_wp-inner }={ ls_bind_wp-outer }|.
+                      ENDIF.
+                    ENDLOOP.
+                    IF lv_edge_label IS NOT INITIAL. EXIT. ENDIF.
+                  ENDLOOP.
+                  IF lv_edge_label IS NOT INITIAL. EXIT. ENDIF.
+                ENDLOOP.
+              ENDIF.
+            ENDIF.
+
+            IF lv_edge_label IS NOT INITIAL.
+              DATA(lv_el_fmt) = format_node_label( i_code = lv_edge_label i_maxlen = 0 ).
+              mm_string = |{ mm_string }{ ind-from } -->\|"{ lv_el_fmt }"\|{ ind-to }\n|.
+            ELSE.
+              mm_string = |{ mm_string }{ ind-from } --> { ind-to }\n|.
+            ENDIF.
+            APPEND ind TO indexes.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+
+      " Update the stack: drop every level >= lv_level, then push the current one
+      DELETE call_stack WHERE stacklevel >= lv_level.
+      APPEND VALUE t_stack_entry(
+        stacklevel = lv_level
+        entity_idx = lv_cur_idx
+        name       = step2-eventname
+      ) TO call_stack.
+
+      lv_prev_stack = lv_level.
+    ENDLOOP.
+
+    " ── Step 4: styles ──────────────────────────────────────────────
+    IF i_type = 'CMAP' AND i_focus IS NOT INITIAL.
+      DATA(lv_enrich_from) = 0.
+      LOOP AT entities INTO DATA(ls_enrich_src).
+        lv_enrich_from = lv_enrich_from + 1.
+        CHECK ls_enrich_src-style = c_style_method.
+        READ TABLE cs_parse_data-tt_calls_line
+          WITH KEY include   = ls_enrich_src-include
+                   eventtype = 'METHOD'
+                   eventname = ls_enrich_src-eventname
+                   class     = ls_enrich_src-class
+          INTO DATA(ls_enrich_line).
+        CHECK sy-subrc = 0.
+        READ TABLE cs_parse_data-tt_progs
+          WITH KEY include = ls_enrich_line-include
+          INTO DATA(ls_enrich_prog).
+        CHECK sy-subrc = 0.
+
+        LOOP AT ls_enrich_prog-t_keywords INTO DATA(ls_enrich_kw)
+          WHERE index >= ls_enrich_line-index AND index <= ls_enrich_line-end_idx.
+          IF ls_enrich_kw-calls_parsed = abap_false.
+            zcl_ace_parser=>parse_tokens(
+              EXPORTING
+                i_program  = CONV #( ls_enrich_kw-program )
+                i_include  = CONV #( ls_enrich_kw-include )
+                i_stmt_idx = ls_enrich_kw-index
+                i_class    = ls_enrich_src-class
+                i_evtype   = 'METHOD'
+                i_ev_name  = ls_enrich_src-eventname
+              CHANGING
+                cs_source  = cs_parse_data ).
+            READ TABLE ls_enrich_prog-t_keywords WITH KEY index = ls_enrich_kw-index INTO ls_enrich_kw.
+          ENDIF.
+
+          LOOP AT ls_enrich_kw-tt_calls INTO DATA(ls_enrich_call)
+            WHERE event = 'METHOD' AND name IS NOT INITIAL.
+            DATA(lv_enrich_to) = 0.
+            LOOP AT entities INTO DATA(ls_enrich_tgt).
+              CHECK ls_enrich_tgt-style = c_style_method
+                AND ls_enrich_tgt-eventname = ls_enrich_call-name.
+              IF ls_enrich_call-class IS NOT INITIAL
+                 AND to_upper( ls_enrich_tgt-class ) <> to_upper( CONV string( ls_enrich_call-class ) ).
+                CONTINUE.
+              ENDIF.
+              lv_enrich_to = sy-tabix.
+              EXIT.
+            ENDLOOP.
+            CHECK lv_enrich_to > 0 AND lv_enrich_to <> lv_enrich_from.
+            READ TABLE indexes WITH KEY from = lv_enrich_from to = lv_enrich_to TRANSPORTING NO FIELDS.
+            IF sy-subrc <> 0.
+              mm_string = |{ mm_string }{ lv_enrich_from } -.-> { lv_enrich_to }\n|.
+              APPEND VALUE #( from = lv_enrich_from to = lv_enrich_to ) TO indexes.
+            ENDIF.
+          ENDLOOP.
+        ENDLOOP.
+      ENDLOOP.
+    ENDIF.
+
+    mm_string = |{ mm_string } classDef event    fill:#FFE0B2,stroke:#E65100\n|.
+    mm_string = |{ mm_string } classDef method   fill:#BBDEFB,stroke:#1565C0\n|.
+    mm_string = |{ mm_string } classDef form     fill:#EEEEEE,stroke:#616161\n|.
+    mm_string = |{ mm_string } classDef constr   fill:#E1BEE7,stroke:#6A1B9A\n|.
+    mm_string = |{ mm_string } classDef enh      fill:#FCE4EC,stroke:#AD1457\n|.
+    mm_string = |{ mm_string } classDef func     fill:#C8E6C9,stroke:#2E7D32\n|.
+
+    DATA(lv_ids) = ``.
+    IF ids_event    IS NOT INITIAL. CONCATENATE LINES OF ids_event    INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } event\n|.    ENDIF.
+    IF ids_method   IS NOT INITIAL. CONCATENATE LINES OF ids_method   INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } method\n|.   ENDIF.
+    IF ids_form     IS NOT INITIAL. CONCATENATE LINES OF ids_form     INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } form\n|.     ENDIF.
+    IF ids_constr   IS NOT INITIAL. CONCATENATE LINES OF ids_constr   INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } constr\n|.   ENDIF.
+    IF ids_enh      IS NOT INITIAL. CONCATENATE LINES OF ids_enh      INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } enh\n|.      ENDIF.
+    IF ids_function IS NOT INITIAL. CONCATENATE LINES OF ids_function INTO lv_ids SEPARATED BY ','. mm_string = |{ mm_string } class { lv_ids } func\n|.     ENDIF.
+
+    mm_string = |{ mm_string }\n|.
+    rv_mm = mm_string.
+
+  ENDMETHOD.
+
+  method FORMAT_NODE_LABEL.
+
+    CONSTANTS lc_br    TYPE string VALUE `<br/>`.
+    CONSTANTS lc_br_ph TYPE string VALUE `##BR##`.
+
+    " Effective max length: use parameter value, but treat 50 (old default) as 100
+    "DATA(lv_maxlen) = COND i( WHEN I_MAXLEN = 50 OR I_MAXLEN = 0 THEN 100 ELSE I_MAXLEN ).
+DATA(lv_maxlen) = 200.
+    RV_LABEL = I_CODE.
+
+    " Protect existing <br/> tags before any text transformations
+    REPLACE ALL OCCURRENCES OF lc_br IN RV_LABEL WITH lc_br_ph IN CHARACTER MODE.
+
+    " Truncate only if lv_maxlen > 0
+    IF lv_maxlen > 0 AND strlen( RV_LABEL ) > lv_maxlen.
+      RV_LABEL = RV_LABEL+0(lv_maxlen).
+    ENDIF.
+
+    REPLACE ALL OCCURRENCES OF `PERFORM`       IN RV_LABEL WITH `FORM`     IN CHARACTER MODE.
+    REPLACE ALL OCCURRENCES OF `CALL FUNCTION` IN RV_LABEL WITH `FUNCTION` IN CHARACTER MODE.
+    REPLACE ALL OCCURRENCES OF `CALL METHOD`   IN RV_LABEL WITH `METHOD`   IN CHARACTER MODE.
+    REPLACE ALL OCCURRENCES OF `-`             IN RV_LABEL WITH ` `        IN CHARACTER MODE.
+    REPLACE ALL OCCURRENCES OF ` `             IN RV_LABEL WITH `&nbsp;`   IN CHARACTER MODE.
+
+    " Restore <br/> tags
+    REPLACE ALL OCCURRENCES OF lc_br_ph IN RV_LABEL WITH lc_br IN CHARACTER MODE.
+
+  endmethod.
+
+  method CLEAN_LABEL.
+    rv_text = i_text.
+    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>newline        IN rv_text WITH ` `.
+    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf          IN rv_text WITH ` `.
+    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>horizontal_tab IN rv_text WITH ` `.
+    " bare CR (first byte of CR_LF) if it survived on its own
+    DATA(lv_cr) = substring( val = cl_abap_char_utilities=>cr_lf off = 0 len = 1 ).
+    REPLACE ALL OCCURRENCES OF lv_cr IN rv_text WITH ` `.
+    CONDENSE rv_text.
+  endmethod.
+
 ENDCLASS.
 
 CLASS zcl_ace_exprs IMPLEMENTATION.
@@ -17005,7 +17481,8 @@ CLASS zcl_ace_code_html IMPLEMENTATION.
   ENDMETHOD.
   METHOD build_scheme.
 
-    DATA(lt_lines) = analyze( it_source = it_source it_kw = it_kw io_scan = io_scan ).
+    DATA(lt_lines) = analyze( it_source = it_source it_kw = it_kw io_scan = io_scan
+                              i_offset = i_offset ).
 
     " Running count of plain statements, so the number of operations between
     " any two lines is one subtraction rather than a scan.
@@ -17353,6 +17830,36 @@ CLASS zcl_ace_code_html IMPLEMENTATION.
       DELETE lt_sub INDEX 1.
     ENDWHILE.
 
+    " Statements after the last structure of the unit, and the unit's own end.
+    " They were only ever flushed when a next structure line came, so a method
+    " with no branches drew nothing but its name, and one ending in a loop lost
+    " everything after it. Outside every frame: those are closed above.
+    IF lt_lines IS NOT INITIAL AND lv_prev_node IS NOT INITIAL.
+      DATA(ls_last) = lt_lines[ lines( lt_lines ) ].
+      DATA(lv_closes) = xsdbool( ls_last-word = 'ENDMETHOD' OR ls_last-word = 'ENDFORM'
+                                 OR ls_last-word = 'ENDMODULE' ).
+      lv_prev_node = ops_node( EXPORTING i_from      = lv_prev_line
+                                         i_to        = COND #( WHEN lv_closes = abap_true
+                                                               THEN ls_last-line
+                                                               ELSE ls_last-line + 1 )
+                                         i_id        = |t{ ls_last-line }|
+                                         i_prev      = lv_prev_node
+                                         i_label     = lv_lbl
+                                         it_ops      = lt_ops
+                                         it_lines    = lt_lines
+                                         it_expanded = it_expanded
+                                         i_expand_all = i_expand_all
+                               CHANGING  cv_mm     = rv_mm
+                                         cv_edges  = lv_edges
+                                         cv_clicks = lv_clicks
+                                         cv_styles = lv_styles ).
+      IF lv_closes = abap_true.
+        rv_mm = rv_mm && |  e{ ls_last-line }("{ scheme_label( ls_last-text ) }")\n|.
+        lv_edges = lv_edges && |  { lv_prev_node }{ arrow( lv_lbl ) }e{ ls_last-line }\n|.
+        CLEAR lv_lbl.
+      ENDIF.
+    ENDIF.
+
     IF lv_styles IS NOT INITIAL.
       rv_mm = rv_mm && |classDef tryblk fill:#eaf6ea,stroke:#2e7d32,color:#000\n| && lv_styles.
     ENDIF.
@@ -17455,7 +17962,8 @@ CLASS zcl_ace_code_html IMPLEMENTATION.
 
       " A call is what the parser recorded in TT_CALLS — the same table the
       " editor navigates by on double-click. No guessing from the text.
-      DATA(lv_txt) = stmt_text( it_lines = it_lines i_line = ls_op-line ).
+      DATA(lv_txt) = stmt_text( it_lines = it_lines i_line = ls_op-line
+                                i_no_comments = abap_true ).
       DATA(lv_is_call) = ls_op-call.
       " Database access and the like stay visible too
       DATA(lv_is_side) = xsdbool( c_side CS | { ls_op-word } | ).
@@ -17521,7 +18029,8 @@ CLASS zcl_ace_code_html IMPLEMENTATION.
       READ TABLE it_lines INTO DATA(ls_one) WITH KEY line = lv_one.
       CHECK sy-subrc = 0.
       DATA(lv_id1) = |p{ lv_one }|.
-      cv_mm = cv_mm && |  { lv_id1 }("{ scheme_label( stmt_text( it_lines = it_lines i_line = lv_one ) ) }")\n|.
+      cv_mm = cv_mm && |  { lv_id1 }("{ scheme_label( stmt_text( it_lines = it_lines i_line = lv_one
+                                                                 i_no_comments = abap_true ) ) }")\n|.
       cv_edges = cv_edges && |  { i_prev }{ arrow( i_label ) }{ lv_id1 }\n|.
       IF cv_first IS INITIAL. cv_first = lv_id1. ENDIF.
       r_node = lv_id1.
@@ -17547,13 +18056,70 @@ CLASS zcl_ace_code_html IMPLEMENTATION.
         EXIT.
       ENDIF.
       IF lv_part IS INITIAL. CONTINUE. ENDIF.
+      " Whether the line ends the run is decided on the line as it stands;
+      " only what is kept of it changes here. A comment between two halves of
+      " one statement must not be read as the end of that statement.
+      IF i_no_comments = abap_true.
+        lv_part = condense( strip_comment( ls_l-text ) ).
+        IF lv_part IS INITIAL. CONTINUE. ENDIF.
+      ENDIF.
       r_text = COND string( WHEN r_text IS INITIAL THEN lv_part
                             ELSE |{ r_text } { lv_part }| ).
       IF strlen( r_text ) > 120. EXIT. ENDIF.
     ENDLOOP.
   ENDMETHOD.
+  METHOD strip_comment.
+
+    r_text = i_text.
+    IF r_text IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    " A star in the FIRST column is a comment line, whatever follows it. The
+    " column is what decides: the same character further along is a
+    " multiplication sign, and condensing the line first would lose that.
+    IF r_text(1) = '*'.
+      CLEAR r_text.
+      RETURN.
+    ENDIF.
+
+    " Otherwise the comment begins at the first quotation mark that is not
+    " inside a literal - and ABAP has two kinds of literal, either of which
+    " can hold one.
+    DATA(lv_len) = strlen( r_text ).
+    DATA lv_i    TYPE i VALUE 0.
+    DATA lv_in   TYPE c LENGTH 1.
+    DATA lv_next TYPE i.
+
+    WHILE lv_i < lv_len.
+      DATA(lv_c) = r_text+lv_i(1).
+      IF lv_in IS INITIAL.
+        CASE lv_c.
+          WHEN c_apos OR c_btick.
+            lv_in = lv_c.
+          WHEN '"'.
+            IF lv_i = 0.
+              CLEAR r_text.
+            ELSE.
+              r_text = r_text(lv_i).
+            ENDIF.
+            RETURN.
+        ENDCASE.
+      ELSEIF lv_c = lv_in.
+        " A doubled quote inside a literal is that quote, not its end.
+        lv_next = lv_i + 1.
+        IF lv_next < lv_len AND r_text+lv_next(1) = lv_in.
+          lv_i = lv_next.
+        ELSE.
+          CLEAR lv_in.
+        ENDIF.
+      ENDIF.
+      lv_i = lv_i + 1.
+    ENDWHILE.
+
+  ENDMETHOD.
   METHOD scheme_label.
-    r_text = condense( i_text ).
+    r_text = condense( strip_comment( i_text ) ).
     " The diagram source passes through HTML twice, so angle brackets are
     " read as tags: FIELD-SYMBOL(<WATCH>) loses everything from the '<' on,
     " and the browser injects closing tags into the mermaid text. Entities
@@ -17777,6 +18343,18 @@ CLASS ZCL_ACE IMPLEMENTATION.
   METHOD constructor.
     CONSTANTS: c_mask TYPE x VALUE '01'.
     mv_prog = i_prog. mv_package = i_package. mv_show_parse_time = i_show_parse_time. i_step = abap_on.
+
+    " Data only. The scanners use this object as a place to keep the parse,
+    " the step table and the depth, and never ask it to draw anything - so a
+    " caller with no GUI session gets exactly that much of it. The tree and
+    " the icon table would both need a screen, and the mermaid check answers
+    " a question about SAP GUI that nobody headless will ask.
+    IF i_headless = abap_true.
+      mo_window = NEW zcl_ace_window( i_debugger = me i_headless = abap_true ).
+      mo_window->mv_new_parser = i_new_parser.
+      RETURN.
+    ENDIF.
+
     zcl_ace_mermaid=>check_mermaid( ). zcl_ace_sel_opt=>init_icons_table( ).
     mo_window = NEW zcl_ace_window( me ). mo_window->mv_new_parser = i_new_parser.
     mo_tree_local = NEW zcl_ace_rtti_tree( i_header = 'Objects & Code Flow' i_type = 'L'
@@ -17884,7 +18462,7 @@ METHOD get_code_flow.
     parse_sel_call( ).
 
     " 1. Prepare steps: deduplicate and sort
-    DATA(steps) = CONV tt_steps( mt_steps ).
+    DATA(steps) = CONV tt_steps( mo_window->mt_steps ).
     SORT steps BY line eventtype eventname.
     DELETE ADJACENT DUPLICATES FROM steps.
     SORT steps BY step.
@@ -18285,14 +18863,14 @@ METHOD enrich_result_lines.
   ENDMETHOD.
 METHOD parse_sel_call.
     CHECK mo_window->ms_sel_call IS NOT INITIAL.
-    CLEAR: mt_steps, mo_window->mt_calls.
+    CLEAR: mo_window->mt_steps, mo_window->mt_calls.
     IF mo_window->ms_sel_call-eventtype = 'FORM'.
       zcl_ace_source_parser=>parse_call_form(
         EXPORTING i_call_name = mo_window->ms_sel_call-eventname
                   i_program   = mo_window->ms_sel_call-program
                   i_include   = mo_window->ms_sel_call-include
                   i_stack     = 0
-                  io_debugger = mo_window->mo_viewer ).
+                  io_walk = mo_window ).
     ELSE.
       zcl_ace_source_parser=>parse_call(
         EXPORTING i_index     = mo_window->ms_sel_call-index
@@ -18302,7 +18880,7 @@ METHOD parse_sel_call.
                   i_include   = mo_window->ms_sel_call-include
                   i_class     = mo_window->ms_sel_call-class
                   i_stack     = 0
-                  io_debugger = mo_window->mo_viewer ).
+                  io_walk = mo_window ).
     ENDIF.
   ENDMETHOD.
 METHOD propagate_vars_backward.
@@ -18559,8 +19137,8 @@ ENDCLASS.
 
 ****************************************************
 INTERFACE lif_abapmerge_marker.
-* abapmerge 0.16.7 - 2026-08-31T10:08:58.866Z
-  CONSTANTS c_merge_timestamp TYPE string VALUE `2026-08-31T10:08:58.866Z`.
+* abapmerge 0.16.7 - 2026-12-08T09:49:09.752Z
+  CONSTANTS c_merge_timestamp TYPE string VALUE `2026-12-08T09:49:09.752Z`.
   CONSTANTS c_abapmerge_version TYPE string VALUE `0.16.7`.
 ENDINTERFACE.
 ****************************************************
