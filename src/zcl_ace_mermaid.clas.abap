@@ -13,13 +13,17 @@ public section.
   data MO_TOOLBAR type ref to CL_GUI_TOOLBAR .
   data MO_DIAGRAM type ref to OBJECT .
   data MV_TYPE type STRING .
-  data MV_CALC_PATH type BOOLEAN .
   data MV_WITH_PARAMS type BOOLEAN .
   data MV_SHOW_EXT type BOOLEAN .
   data mv_scheme_only type abap_bool.
   data mv_map_methods type abap_bool.
   data mv_tree type abap_bool value abap_true.
   data mo_tree type ref to cl_gui_html_viewer.
+  data ms_formula_pick type zif_ace_parse_data=>ts_var.
+  data mt_formula type zif_ace_parse_data=>tt_calculated.
+  methods show_formula.
+  methods prepare_tree.
+  class-methods formula_script returning value(rv_js) type string.
   methods show_tree importing it_page type w3htmltab.
   data MV_ALL_METHODS type BOOLEAN .
   data MV_DIRECTION type UI_FUNC .
@@ -857,15 +861,16 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
        ( function = 'TB'       icon = CONV #( icon_view_expand_vertical )   quickinfo = 'Vertical'   text = '' )
        ( function = 'LR'       icon = CONV #( icon_view_expand_horizontal ) quickinfo = 'Horizontal' text = '' )
        ( butn_type = 3 )
+       ( function = 'FORMULA' icon = CONV #( icon_biw_formula ) quickinfo = 'Derivation and expression for the variable selected in the tree' text = 'Formula' )
        ( function = 'MAP_LEVEL' icon = CONV #( icon_structure ) quickinfo = 'Switch between classes and methods' text = 'Classes' )
        ( function = 'MAP_VIEW' icon = CONV #( icon_workflow_process ) quickinfo = 'Switch between hierarchy and Mermaid' text = 'Hierarchy' )
        ( butn_type = 3 )
        ( function = 'CALLS' icon = CONV #( icon_workflow_process ) quickinfo = 'Toggle calls flow and map' text = 'Calls Flow' )
        ( function = 'FLOW' icon = CONV #( icon_wizard ) quickinfo = 'Toggle flow scheme and map' text = 'Flow Scheme' )
        ( butn_type = 3 )
-       ( function = 'TOGGLE_CALC'  icon = CONV #( icon_biw_formula )      quickinfo = 'Toggle: show all steps / only calculated' text = 'Show All Steps' )
+       ( function = 'TOGGLE_CALC'  icon = CONV #( icon_biw_formula )      quickinfo = 'Filter Code Flow and Calls Flow. Double-click variables in the tree to select or clear.' text = 'All Steps' )
        ( function = 'TOGGLE_PARAMS' icon = CONV #( icon_parameter )       quickinfo = 'Toggle: show / hide call parameters'      text = 'Show Params' )
-       ( function = 'TOGGLE_EXT'   icon = CONV #( icon_connect )          quickinfo = 'Toggle: show / hide external calls (Class Map)' text = 'Show External' )
+       ( function = 'TOGGLE_EXT'   icon = CONV #( icon_connect )          quickinfo = 'Include calls without a matching target in this map' text = 'External Calls Off' )
        ( function = 'TOGGLE_ALLM'  icon = CONV #( icon_complete )         quickinfo = 'Toggle: programs/classes only  vs  all blocks (events/forms/methods)' text = 'All Blocks' )
        ( butn_type = 3 )
        ( function = 'DEPTH_M'  icon = CONV #( icon_arrow_left )            quickinfo = 'Decrease depth' text = '' )
@@ -873,7 +878,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
        ( function = 'DEPTH_P'  icon = CONV #( icon_arrow_right )           quickinfo = 'Increase depth' text = '' )
        ( butn_type = 3 )
        ( function = 'SCHEXP'   icon = CONV #( icon_expand )                quickinfo = 'Expand / collapse every stretch of operations' text = 'Expand all' )
-       ( function = 'NEWWIN'   icon = CONV #( icon_create_text )           quickinfo = 'Node click: open a separate source popup instead of reusing the source window' text = 'Main window' )
+       ( function = 'NEWWIN'   icon = CONV #( icon_create_text )           quickinfo = 'Where a node click opens source: editor or popup' text = 'Open in Editor' )
        ( butn_type = 3 )
        ( function = 'TEXT'     icon = CONV #( icon_wd_caption )            quickinfo = 'Mermaid Diagram text' text = '' )
        ( function = 'PERR'     icon = CONV #( icon_message_error_small )   quickinfo = 'Show last mermaid parse error' text = '' )
@@ -905,7 +910,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
       CASE mv_type.
         WHEN 'CALLS'. text = 'Calls flow'.
-        WHEN 'CMAP'.  text = 'Map'.
+        WHEN 'CMAP' OR 'FORMULA'. text = 'Map'.
         WHEN 'SCHEME'. text = 'Branch scheme'.
       ENDCASE.
 
@@ -936,7 +941,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       apply_toolbar_mode( ).
 
       CASE mv_type.
-        WHEN 'CALLS'. steps_flow( i_with_params = mv_with_params i_calc_path = mv_calc_path ).
+        WHEN 'CALLS'. steps_flow( i_with_params = mv_with_params i_calc_path = mo_viewer->mo_window->mv_calc_only ).
         WHEN 'CMAP'.  class_map( ).
       ENDCASE.
 
@@ -987,11 +992,22 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         mo_toolbar->set_button_info(
           EXPORTING fcode = 'NEWWIN'
                     text  = COND #( WHEN mv_new_window = abap_true
-                                    THEN 'New window' ELSE 'Main window' ) ).
+                                    THEN 'Open in Popup' ELSE 'Open in Editor' ) ).
         RETURN.
       ENDIF.
 
-      IF fcode = 'MAP_LEVEL'.
+      IF fcode = 'FORMULA'.
+        CLEAR ms_formula_pick.
+        IF mv_type = 'FORMULA'.
+          mv_type = 'CMAP'.
+        ELSE.
+          IF lines( mo_viewer->mt_selected_var ) <> 1 OR mo_viewer->mt_selected_var[ 1 ]-eventname IS INITIAL.
+            MESSAGE 'Double-click one local variable or parameter in the source tree first' TYPE 'S' DISPLAY LIKE 'I'.
+            RETURN.
+          ENDIF.
+          mv_type = 'FORMULA'.
+        ENDIF.
+      ELSEIF fcode = 'MAP_LEVEL'.
         mv_map_methods = xsdbool( mv_map_methods = abap_false ).
       ELSEIF fcode = 'MAP_VIEW'.
         mv_tree = xsdbool( mv_tree = abap_false ).
@@ -1000,12 +1016,9 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       ELSEIF fcode = 'LR' OR fcode = 'TB'.
         mv_direction = fcode.
       ELSEIF fcode = 'TOGGLE_CALC'.
-        mv_calc_path = COND #( WHEN mv_calc_path = abap_true THEN abap_false ELSE abap_true ).
-        mo_toolbar->set_button_info(
-          EXPORTING fcode = 'TOGGLE_CALC'
-                    text  = COND #( WHEN mv_calc_path = abap_true
-                                    THEN 'Only Calculated'
-                                    ELSE 'Show All Steps' ) ).
+        mo_viewer->mo_window->mv_calc_only = xsdbool( mo_viewer->mo_window->mv_calc_only = abap_false ).
+        mo_viewer->mo_window->update_calc_filter( ).
+        RETURN.
       ELSEIF fcode = 'TOGGLE_PARAMS'.
         mv_with_params = COND #( WHEN mv_with_params = abap_true THEN abap_false ELSE abap_true ).
         mo_toolbar->set_button_info(
@@ -1018,8 +1031,8 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         mo_toolbar->set_button_info(
           EXPORTING fcode = 'TOGGLE_EXT'
                     text  = COND #( WHEN mv_show_ext = abap_true
-                                    THEN 'Hide External'
-                                    ELSE 'Show External' ) ).
+                                    THEN 'External Calls On'
+                                    ELSE 'External Calls Off' ) ).
       ELSEIF fcode = 'TOGGLE_ALLM'.
         mv_all_methods = COND #( WHEN mv_all_methods = abap_true THEN abap_false ELSE abap_true ).
         mo_toolbar->set_button_info(
@@ -1093,7 +1106,377 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
   endmethod.
 
 
-  METHOD show_tree.
+  METHOD show_formula.
+    TYPES: BEGIN OF ty_stmt,
+             id TYPE i,
+             idx TYPE i,
+             line TYPE i,
+             t TYPE string_table,
+             calls TYPE zif_ace_parse_data=>tt_calls,
+           END OF ty_stmt,
+           BEGIN OF ty_unit,
+             cls TYPE string,
+             kind TYPE string,
+             name TYPE string,
+             prog TYPE string,
+             inc TYPE string,
+             rows TYPE STANDARD TABLE OF ty_stmt WITH EMPTY KEY,
+           END OF ty_unit,
+           BEGIN OF ty_model,
+             cls TYPE string,
+             kind TYPE string,
+             name TYPE string,
+             var TYPE string,
+             inc TYPE string,
+             upto TYPE i,
+             direction TYPE string,
+             units TYPE STANDARD TABLE OF ty_unit WITH EMPTY KEY,
+           END OF ty_model.
+    DATA ls_model TYPE ty_model.
+    DATA(lo_win) = mo_viewer->mo_window.
+    CLEAR: mt_node_map, mt_formula.
+    IF ms_formula_pick-name IS NOT INITIAL.
+      ls_model-cls = ms_formula_pick-class.
+      ls_model-kind = ms_formula_pick-eventtype.
+      ls_model-name = ms_formula_pick-eventname.
+      ls_model-var = ms_formula_pick-name.
+      ls_model-inc = ms_formula_pick-include.
+      ls_model-upto = ms_formula_pick-line.
+    ELSE.
+      READ TABLE mo_viewer->mt_selected_var INDEX 1 INTO DATA(ls_sel).
+      CHECK sy-subrc = 0.
+      ls_model-cls = ls_sel-class.
+      ls_model-kind = ls_sel-eventtype.
+      ls_model-name = ls_sel-eventname.
+      ls_model-var = ls_sel-name.
+    ENDIF.
+    ls_model-direction = mv_direction.
+
+    " Keep statement boundaries, call bindings and token boundaries intact.
+    " Walk implementations only. A declaration can share the method name.
+    DATA(lt_units) = lo_win->ms_sources-tt_calls_line.
+    SORT lt_units BY include index class eventtype eventname.
+    DELETE ADJACENT DUPLICATES FROM lt_units COMPARING include index class eventtype eventname.
+    LOOP AT lt_units INTO DATA(ls_unit) WHERE index > 0 AND ( eventtype = 'METHOD' OR eventtype = 'FORM' ).
+      READ TABLE lo_win->ms_sources-tt_progs ASSIGNING FIELD-SYMBOL(<src>) WITH KEY include = ls_unit-include.
+      CHECK sy-subrc = 0 AND <src>-scan IS BOUND.
+      READ TABLE <src>-t_keywords WITH KEY index = ls_unit-index INTO DATA(ls_start).
+      CHECK sy-subrc = 0 AND ls_start-name = ls_unit-eventtype.
+      DATA(lv_first) = sy-tabix + 1.
+      APPEND INITIAL LINE TO ls_model-units ASSIGNING FIELD-SYMBOL(<unit>).
+      <unit>-cls = ls_unit-class.
+      <unit>-kind = ls_unit-eventtype.
+      <unit>-name = ls_unit-eventname.
+      <unit>-prog = ls_unit-program.
+      <unit>-inc = ls_unit-include.
+      LOOP AT <src>-t_keywords ASSIGNING FIELD-SYMBOL(<key>) FROM lv_first.
+        IF <key>-name = 'ENDMETHOD' OR <key>-name = 'ENDFORM' OR <key>-name = 'METHOD' OR <key>-name = 'FORM'.
+          EXIT.
+        ENDIF.
+        CHECK <key>-from > 0 AND <key>-to >= <key>-from.
+        IF <key>-calls_parsed = abap_false.
+          zcl_ace_parser=>parse_tokens(
+            EXPORTING i_program = CONV #( ls_unit-program ) i_include = CONV #( ls_unit-include )
+                      i_stmt_idx = <key>-index i_class = ls_unit-class
+                      i_evtype = ls_unit-eventtype i_ev_name = ls_unit-eventname
+            CHANGING cs_source = lo_win->ms_sources ).
+        ENDIF.
+        APPEND VALUE #( include = ls_unit-include line = COND #( WHEN <key>-v_line > 0 THEN <key>-v_line ELSE <key>-line ) )
+          TO mt_formula.
+        APPEND INITIAL LINE TO <unit>-rows ASSIGNING FIELD-SYMBOL(<stmt>).
+        <stmt>-idx = <key>-index.
+        <stmt>-id = lines( mt_formula ).
+        <stmt>-line = <key>-line.
+        <stmt>-calls = <key>-tt_calls.
+        LOOP AT <src>-scan->tokens INTO DATA(ls_token) FROM <key>-from TO <key>-to.
+          CHECK ls_token-str <> '.' AND ls_token-str IS NOT INITIAL.
+          APPEND CONV string( ls_token-str ) TO <stmt>-t.
+        ENDLOOP.
+      ENDLOOP.
+    ENDLOOP.
+    DATA(lo_writer) = cl_sxml_string_writer=>create( type = if_sxml=>co_xt_json ).
+    CALL TRANSFORMATION id SOURCE model = ls_model RESULT XML lo_writer.
+    DATA(lv_json) = cl_abap_codepage=>convert_from( source = lo_writer->get_output( ) ).
+    " Never interpolate ABAP literals into executable JavaScript.
+    REPLACE ALL OCCURRENCES OF '<' IN lv_json WITH '\u003c'.
+    DATA(lv_doc) = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge">` &&
+      `<style>body{font:14px Segoe UI,Arial;color:#153650;margin:16px}button,select,input{font:inherit;color:inherit}` &&
+      `button,select{cursor:pointer;border:1px solid #a4bed6;background:white;border-radius:4px;padding:4px 9px;margin-right:6px}` &&
+      `button.active{background:#164d80;color:white}section{margin:14px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef5fc;padding:12px}` &&
+      `ul{list-style:none;border-left:1px solid #aec8db;margin:0 0 0 12px;padding-left:15px}li{padding:4px 0;white-space:nowrap}` &&
+      `.lr li{display:flex;align-items:center}a,span{display:inline-block;padding:5px 9px;background:#e5f2ff;border-radius:4px;color:#134b7e;text-decoration:none}` &&
+      `a:hover{outline:1px solid #2f71ae}span{background:#fff1ce;color:#734810}small{color:#526979}strong{margin-right:12px}</style></head>` &&
+      `<body><div id="tools"></div><section id="result"></section><div id="tree"></div><script id="model" type="application/json">` &&
+      lv_json && `</script><script>` && formula_script( ) && `</script></body></html>`.
+    prepare_tree( ).
+    DATA(lv_bytes) = cl_abap_codepage=>convert_to( source = lv_doc ).
+    DATA lt_bin TYPE solix_tab.
+    CALL FUNCTION 'SCMS_XSTRING_TO_BINARY'
+      EXPORTING buffer = lv_bytes
+      TABLES binary_tab = lt_bin.
+    DATA lv_url TYPE w3url.
+    mo_tree->load_data( EXPORTING size = xstrlen( lv_bytes )
+                        IMPORTING assigned_url = lv_url CHANGING data_table = lt_bin EXCEPTIONS OTHERS = 1 ).
+    IF sy-subrc <> 0.
+      MESSAGE 'Cannot load formula' TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ENDIF.
+    mo_tree->show_url( url = lv_url ).
+    mo_tree->set_visible( 'X' ).
+  ENDMETHOD.
+
+  METHOD formula_script.
+    DATA lt_js TYPE string_table.
+    APPEND `function derive(data, selected) {` TO lt_js.
+    APPEND `  var units = data.UNITS, callers = [], budget = 1500, active = {}, memo = {}, truncated = false;` TO lt_js.
+    APPEND `  function clean(x) { return (x || '').replace(/^@/,'').replace(/^(?:DATA|FINAL)\(([^)]+)\)$/,'$1'); }` TO lt_js.
+    APPEND `  function variable(x) { return /^(?:[A-Z_][\w~]*|<\w+>)(?:-[\w]+)*$/.test(x); }` TO lt_js.
+    APPEND `  function matches(name,base) { return base && (name===base || name.indexOf(base+'-')===0); }` TO lt_js.
+    APPEND `  function node(label,expr,site,kids) { return {label:label,expr:expr,site:site,kids:kids||[]}; }` TO lt_js.
+    APPEND `  function leaf(x) { return node(x,x); }` TO lt_js.
+    APPEND `  function choice(name,list) {` TO lt_js.
+    APPEND `    if (!list.length) return leaf(name);` TO lt_js.
+    APPEND `    if(list.length>64){truncated=true;list=list.slice(0,64);}` TO lt_js.
+    APPEND `    if (list.length===1) return list[0];` TO lt_js.
+    APPEND `    var terms=list.map(function(n){return n.expr;}).join(' | ');` TO lt_js.
+    APPEND `    if(terms.length>4000){terms=terms.slice(0,4000)+'...';truncated=true;}` TO lt_js.
+    APPEND `    return node(name+' (possible sources)', 'ONE OF ['+terms+']',null,list);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function group(s) { return /[ +*/]/.test(s)?'('+s+')':s; }` TO lt_js.
+    APPEND `  function target(u,c) {` TO lt_js.
+    APPEND `    var found = units.filter(function(v){` TO lt_js.
+    APPEND `      if(v.KIND!==c.EVENT || v.NAME!==c.NAME) return false;` TO lt_js.
+    APPEND `      if(c.EVENT==='FORM') return v.PROG===u.PROG;` TO lt_js.
+    APPEND `      if(!c.CLASS && c.OUTER && c.OUTER!=='ME') return false;` TO lt_js.
+    APPEND `      return v.CLS===(c.CLASS||u.CLS) && (v.CLS!==u.CLS || u.PROG===v.PROG);` TO lt_js.
+    APPEND `    });` TO lt_js.
+    APPEND `    return found.length===1?found[0]:null;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  units.forEach(function(u,ui){` TO lt_js.
+    APPEND `    u.id=ui;` TO lt_js.
+    APPEND `    var stack=[];` TO lt_js.
+    APPEND `    u.ROWS.forEach(function(s,i){` TO lt_js.
+    APPEND `      s.unit=u; s.i=i;` TO lt_js.
+    APPEND `      var op=s.T[0];` TO lt_js.
+    APPEND `      if(/^(ENDIF|ENDCASE|ENDLOOP|ENDDO|ENDWHILE|ENDTRY|ENDSELECT)$/.test(op)) stack.pop();` TO lt_js.
+    APPEND `      if(/^(IF|CASE|LOOP|DO|WHILE|TRY)$/.test(op)) stack.push(op+' '+s.LINE);` TO lt_js.
+    APPEND `      if(/^(ELSE|ELSEIF|WHEN|CATCH)$/.test(op)&&stack.length) stack[stack.length-1]=op+' '+s.LINE;` TO lt_js.
+    APPEND `      s.path=stack.join('/');` TO lt_js.
+    APPEND `      s.CALLS.forEach(function(c){` TO lt_js.
+    APPEND `        c.to=target(u,c);` TO lt_js.
+    APPEND `        if(c.to) callers.push({s:s,c:c});` TO lt_js.
+    APPEND `      });` TO lt_js.
+    APPEND `    });` TO lt_js.
+    APPEND `  });` TO lt_js.
+    APPEND `  function actual(link,name,ctx,depth) {` TO lt_js.
+    APPEND `    var res=[];` TO lt_js.
+    APPEND `    link.c.BINDINGS.forEach(function(b){` TO lt_js.
+    APPEND `      if(b.DIR==='E'||!matches(name,b.INNER)||!b.OUTER) return;` TO lt_js.
+    APPEND `      var x=clean(b.OUTER)+name.slice(b.INNER.length);` TO lt_js.
+    APPEND `      var args=link.c.args&&link.c.args[b.INNER];` TO lt_js.
+    APPEND `      if(args&&args.length>1)x=args.join(' ');` TO lt_js.
+    APPEND `      var child=args&&args.length>1?rhs(link.s,args,ctx,depth+1,''):` TO lt_js.
+    APPEND `        variable(x)?walk(link.s.unit,x,link.s.i,ctx,depth+1):leaf(x);` TO lt_js.
+    APPEND `      res.push(node(name+' \u2190 '+x,child.expr,link.s,[child]));` TO lt_js.
+    APPEND `    });` TO lt_js.
+    APPEND `    return res;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function argumentsOf(c,ts){` TO lt_js.
+    APPEND `    var args={},inputs=c.BINDINGS.filter(function(b){return b.DIR==='I';});` TO lt_js.
+    APPEND `    var key=inputs.length===1?inputs[0].INNER:'',d=0;` TO lt_js.
+    APPEND `    for(var j=0;j<ts.length;j++){` TO lt_js.
+    APPEND `      var t=ts[j];` TO lt_js.
+    APPEND `      if(!d&&/^(IMPORTING|CHANGING|RECEIVING|EXCEPTIONS)$/.test(t))break;` TO lt_js.
+    APPEND `      if(!d&&t==='EXPORTING')continue;` TO lt_js.
+    APPEND `      if(!d&&ts[j+1]==='='){key=t;j++;continue;}` TO lt_js.
+    APPEND `      if(key)(args[key]||(args[key]=[])).push(t);` TO lt_js.
+    APPEND `      d+=(t.match(/\(/g)||[]).length-(t.match(/\)/g)||[]).length;` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return args;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function output(s,c,b,suffix,ctx,depth) {` TO lt_js.
+    APPEND `    var frame={s:s,c:c,up:ctx,key:s.ID+'/'+(ctx?ctx.key:'')};` TO lt_js.
+    APPEND `    return walk(c.to,b.INNER+suffix,c.to.ROWS.length,frame,depth+1);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function rhs(s,parts,ctx,depth,suffix) {` TO lt_js.
+    APPEND `    var kids=[], result=[], used={};` TO lt_js.
+    APPEND `    for(var i=0;i<parts.length;i++){` TO lt_js.
+    APPEND `      var t=parts[i], x=clean(t);` TO lt_js.
+    APPEND `      if(/\($/.test(t)&&t!=='('){` TO lt_js.
+    APPEND `        var method=t.slice(0,-1).split(/->|=>/).pop(), end=i+1, level=1;` TO lt_js.
+    APPEND `        while(end<parts.length&&level){` TO lt_js.
+    APPEND `          level+=(parts[end].match(/\(/g)||[]).length-(parts[end].match(/\)/g)||[]).length; end++;` TO lt_js.
+    APPEND `        }` TO lt_js.
+    APPEND `        var candidates=s.CALLS.filter(function(c){return c.NAME===method;});` TO lt_js.
+    APPEND `        var c=candidates[0], outs=c&&c.BINDINGS.filter(function(b){return b.DIR==='E'&&b.INNER;});` TO lt_js.
+    APPEND `        if(candidates.length===1&&c.to&&outs.length===1&&!level){` TO lt_js.
+    APPEND `          c.args=argumentsOf(c,parts.slice(i+1,end-1));` TO lt_js.
+    APPEND `          var ret=output(s,c,outs[0],parts.length===end?suffix:'',ctx,depth);` TO lt_js.
+    APPEND `          kids.push(ret); result.push(group(ret.expr)); i=end-1; continue;` TO lt_js.
+    APPEND `        }` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      if(variable(x)&&parts[i+1]!=='='&&!/^(ABAP_TRUE|ABAP_FALSE|SPACE|AND|OR|NOT|MOD|DIV|CONV|VALUE|NEW|COND|WHEN|THEN|ELSE|INITIAL)$/.test(x)){` TO lt_js.
+    APPEND `        if(parts.length===1) x+=suffix;` TO lt_js.
+    APPEND `        if(!used[x]){` TO lt_js.
+    APPEND `          used[x]=walk(s.unit,x,s.i,ctx,depth+1);` TO lt_js.
+    APPEND `          kids.push(used[x]);` TO lt_js.
+    APPEND `        }` TO lt_js.
+    APPEND `        result.push(parts.length===1?used[x].expr:group(used[x].expr));` TO lt_js.
+    APPEND `      } else result.push(t);` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    var text=result.join(' ');` TO lt_js.
+    APPEND `    if(text.length>4000){truncated=true;text=text.slice(0,4000)+'...';}` TO lt_js.
+    APPEND `    return node(parts.join(' '),text,s,kids);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function definition(s,name,ctx,depth) {` TO lt_js.
+    APPEND `    var t=s.T, lhs=clean(t[0]), op=t[1], body=null;` TO lt_js.
+    APPEND `    if(matches(name,lhs)&&/^(=|\+=|-=|\*=|\/=)$/.test(op)){` TO lt_js.
+    APPEND `      var parts=t.slice(2);` TO lt_js.
+    APPEND `      if(op!=='=') parts=[lhs,op[0]].concat(parts.length===1?parts:['('].concat(parts,[')']));` TO lt_js.
+    APPEND `      body=rhs(s,parts,ctx,depth,name.slice(lhs.length));` TO lt_js.
+    APPEND `    } else if(t[0]==='MOVE'&&t[2]==='TO'&&matches(name,clean(t[3]))){` TO lt_js.
+    APPEND `      body=rhs(s,[t[1]],ctx,depth,name.slice(clean(t[3]).length));` TO lt_js.
+    APPEND `    } else if(t[0]==='SELECT'&&t.indexOf('INTO')>0){` TO lt_js.
+    APPEND `      var pos=t.indexOf('INTO')+1;` TO lt_js.
+    APPEND `      while(/^(CORRESPONDING|FIELDS|OF|TABLE)$/.test(t[pos]))pos++;` TO lt_js.
+    APPEND `      var dest=clean(t[pos]), from=t.indexOf('FROM');` TO lt_js.
+    APPEND `      if(from<0||!matches(name,dest))return null;` TO lt_js.
+    APPEND `      var field=name.slice(dest.length+1), fields=t.slice(1,from).filter(function(a){return a!==','&&a!=='SINGLE';});` TO lt_js.
+    APPEND `      if(field&&fields.indexOf('*')<0&&fields.indexOf(field)<0)return null;` TO lt_js.
+    APPEND `      var source=t[from+1];` TO lt_js.
+    APPEND `      return node('From '+source+': '+(field||fields.join(' ')),source+'.'+(field||fields.join(' ')),s);` TO lt_js.
+    APPEND `    } else {` TO lt_js.
+    APPEND `      var alternatives=[];` TO lt_js.
+    APPEND `      s.CALLS.forEach(function(c){` TO lt_js.
+    APPEND `        if(!c.to)return;` TO lt_js.
+    APPEND `        c.BINDINGS.forEach(function(b){` TO lt_js.
+    APPEND `          var outer=clean(b.OUTER);` TO lt_js.
+    APPEND `          if((b.DIR==='C'||b.DIR==='E')&&b.INNER&&matches(name,outer)){` TO lt_js.
+    APPEND `            alternatives.push(output(s,c,b,name.slice(outer.length),ctx,depth));` TO lt_js.
+    APPEND `          }` TO lt_js.
+    APPEND `        });` TO lt_js.
+    APPEND `      });` TO lt_js.
+    APPEND `      if(!alternatives.length)return null;` TO lt_js.
+    APPEND `      var alt=choice(name,alternatives);` TO lt_js.
+    APPEND `      body=node(name,alt.expr,s,[alt]);` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    body.label=t.join(' ');` TO lt_js.
+    APPEND `    return body;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function walk(u,name,before,ctx,depth) {` TO lt_js.
+    APPEND `    var local=[u.id,name,before].join(':'), key=local+'@'+(ctx?ctx.key:'');` TO lt_js.
+    APPEND `    if(memo[key])return memo[key];` TO lt_js.
+    APPEND `    if(active[key]||depth>48||--budget<0){truncated=true;return node(name+' (cycle or limit)',name);}` TO lt_js.
+    APPEND `    active[key]=true;` TO lt_js.
+    APPEND `    var choices=[],done=false,path=before<u.ROWS.length?u.ROWS[before].path:'';` TO lt_js.
+    APPEND `    for(var i=before-1;i>=0;i--){` TO lt_js.
+    APPEND `      var s=u.ROWS[i], value=definition(s,name,ctx,depth);` TO lt_js.
+    APPEND `      if(!value)continue;` TO lt_js.
+    APPEND `      if(choices.length>=64){truncated=true;break;}` TO lt_js.
+    APPEND `      choices.push(value);` TO lt_js.
+    APPEND `      if(!s.path||s.path===path){done=true;break;}` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    if(!done){` TO lt_js.
+    APPEND `      var inputs=[];` TO lt_js.
+    APPEND `      if(ctx)inputs=actual(ctx,name,ctx.up,depth);` TO lt_js.
+    APPEND `      else callers.forEach(function(link){if(link.c.to===u)inputs=inputs.concat(actual(link,name,null,depth));});` TO lt_js.
+    APPEND `      if(!inputs.length&&choices.length)inputs.push(leaf(name+' (entry)'));` TO lt_js.
+    APPEND `      choices=choices.concat(inputs);` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    delete active[key];` TO lt_js.
+    APPEND `    return memo[key]=choice(name,choices);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  var roots=units.filter(function(u){return u.CLS===data.CLS&&u.KIND===data.KIND&&u.NAME===data.NAME&&(!data.INC||data.INC===u.INC);});` TO lt_js.
+    APPEND `  var name=selected||data.VAR;` TO lt_js.
+    APPEND `  var root=choice(name,roots.map(function(u){` TO lt_js.
+    APPEND `    var end=u.ROWS.length;` TO lt_js.
+    APPEND `    if(data.UPTO)while(end&&u.ROWS[end-1].IDX>data.UPTO)end--;` TO lt_js.
+    APPEND `    return walk(u,name,end,null,0);` TO lt_js.
+    APPEND `  }));` TO lt_js.
+    APPEND `  return {root:root,truncated:truncated,missing:!roots.length,units:roots};` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `function renderFormula(data) {` TO lt_js.
+    APPEND `  var tools=document.getElementById('tools'), result=document.getElementById('result'), tree=document.getElementById('tree');` TO lt_js.
+    APPEND `  function put(parent,tag,text){` TO lt_js.
+    APPEND `    var el=document.createElement(tag);` TO lt_js.
+    APPEND `    el.textContent=text||'';` TO lt_js.
+    APPEND `    parent.appendChild(el);` TO lt_js.
+    APPEND `    return el;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function link(parent,n,label) {` TO lt_js.
+    APPEND `    if(!n.site)return put(parent,'span',label);` TO lt_js.
+    APPEND `    var s=n.site, u=s.unit, loc=(u.CLS||u.PROG)+' / '+u.NAME+'  L'+s.LINE;` TO lt_js.
+    APPEND `    var el=put(parent,'a',label+'    ['+loc+']');` TO lt_js.
+    APPEND `    el.href='sapevent:acecalc_'+s.ID;` TO lt_js.
+    APPEND `    el.title=s.T.join(' ');` TO lt_js.
+    APPEND `    return el;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  var name=data.VAR, model=derive(data,name), mode='Derivation', depth=4, fields=[name];` TO lt_js.
+    APPEND `  model.units.forEach(function(u){u.ROWS.forEach(function(s){s.T.forEach(function(t){` TO lt_js.
+    APPEND `    if(t.indexOf(data.VAR+'-')===0&&/^[\w-]+$/.test(t)&&fields.indexOf(t)<0)fields.push(t);` TO lt_js.
+    APPEND `  });});});` TO lt_js.
+    APPEND `  put(tools,'strong',(data.CLS||data.KIND)+' / '+data.NAME);` TO lt_js.
+    APPEND `  var select=put(tools,'select');` TO lt_js.
+    APPEND `  fields.forEach(function(x){put(select,'option',x);});` TO lt_js.
+    APPEND `  select.onchange=function(){name=select.value;model=derive(data,name);draw();};` TO lt_js.
+    APPEND `  var a=put(tools,'button','Derivation'),b=put(tools,'button','Expression');` TO lt_js.
+    APPEND `  a.onclick=function(){mode='Derivation';draw();};` TO lt_js.
+    APPEND `  b.onclick=function(){mode='Expression';draw();};` TO lt_js.
+    APPEND `  var controls=put(tools,'label',' Depth ');` TO lt_js.
+    APPEND `  var less=put(controls,'button','-'), count=put(controls,'small'), more=put(controls,'button','+'), all=put(controls,'button');` TO lt_js.
+    APPEND `  less.onclick=function(){depth=Math.max(0,Math.min(depth,max)-1);draw();};` TO lt_js.
+    APPEND `  more.onclick=function(){depth=Math.min(max,depth+1);draw();};` TO lt_js.
+    APPEND `  all.onclick=function(){depth=depth>=max?0:max;draw();};` TO lt_js.
+    APPEND `  var max=0;` TO lt_js.
+    APPEND `  function draw(){` TO lt_js.
+    APPEND `    result.textContent='';tree.textContent='';` TO lt_js.
+    APPEND `    tree.className=data.DIRECTION==='LR'?'lr':'';` TO lt_js.
+    APPEND `    a.className=mode==='Derivation'?'active':'';` TO lt_js.
+    APPEND `    b.className=mode==='Expression'?'active':'';` TO lt_js.
+    APPEND `    controls.style.display=mode==='Expression'?'none':'';` TO lt_js.
+    APPEND `    if(model.missing){put(result,'span','No implementation in the current analysis.');return;}` TO lt_js.
+    APPEND `    if(!model.root.site&&!model.root.kids.length){put(result,'span','No assignment or caller found for '+name+' in the current analysis.');return;}` TO lt_js.
+    APPEND `    put(result,'small','Static analysis. ONE OF denotes possible sources.'+(model.truncated?' Analysis limit reached.':''));` TO lt_js.
+    APPEND `    if(mode==='Expression'){` TO lt_js.
+    APPEND `      put(result,'pre',name+' = '+model.root.expr);` TO lt_js.
+    APPEND `      put(result,'strong','Calculation steps');` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    var shown=[], steps=[], nstep=0;` TO lt_js.
+    APPEND `    max=0;` TO lt_js.
+    APPEND `    function visit(n,parent,level) {` TO lt_js.
+    APPEND `      max=Math.max(max,level);` TO lt_js.
+    APPEND `      var repeated=shown.indexOf(n)>=0;` TO lt_js.
+    APPEND `      var li=parent&&put(parent,'li'), sub=null;` TO lt_js.
+    APPEND `      if(li){` TO lt_js.
+    APPEND `        if(n.kids.length&&!repeated){` TO lt_js.
+    APPEND `          var btn=put(li,'button',level>=depth?'+':'-');` TO lt_js.
+    APPEND `          btn.onclick=function(){var closed=sub.style.display==='none';sub.style.display=closed?'':'none';btn.textContent=closed?'-':'+';};` TO lt_js.
+    APPEND `        }` TO lt_js.
+    APPEND `        link(li,n,(repeated?'\u21aa ':'')+n.label);` TO lt_js.
+    APPEND `        if(n.kids.length&&!repeated){` TO lt_js.
+    APPEND `          sub=put(li,'ul');` TO lt_js.
+    APPEND `          if(level>=depth)sub.style.display='none';` TO lt_js.
+    APPEND `        }` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      if(repeated)return;` TO lt_js.
+    APPEND `      shown.push(n);` TO lt_js.
+    APPEND `      n.kids.forEach(function(child){visit(child,sub,level+1);});` TO lt_js.
+    APPEND `      if(n.site&&steps.indexOf(n.site.ID)<0){` TO lt_js.
+    APPEND `        steps.push(n.site.ID);` TO lt_js.
+    APPEND `        if(mode==='Expression')link(put(tree,'div'),n,(++nstep)+'. '+n.site.T.join(' '));` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    visit(model.root,mode==='Derivation'?put(tree,'ul'):null,0);` TO lt_js.
+    APPEND `    count.textContent=' '+Math.min(max,depth)+' / '+max+' ';` TO lt_js.
+    APPEND `    all.textContent=depth>=max?'Collapse all':'Expand all';` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  draw();` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `renderFormula(JSON.parse(document.getElementById('model').textContent).MODEL);` TO lt_js.
+    rv_js = concat_lines_of( table = lt_js sep = cl_abap_char_utilities=>newline ).
+  ENDMETHOD.
+
+  METHOD prepare_tree.
     DATA lo_graph TYPE REF TO cl_gui_html_viewer.
     IF mo_diagram IS BOUND.
       CALL METHOD mo_diagram->('GET_HTML_VIEWER') RECEIVING result = lo_graph.
@@ -1106,6 +1489,10 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       mo_tree->set_registered_events( events = lt_events ).
       SET HANDLER on_node_click FOR mo_tree.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD show_tree.
+    prepare_tree( ).
     DATA lt_html TYPE w3htmltab.
     APPEND '<!doctype html><html><head><meta http-equiv="X-UA-Compatible" content="IE=edge"><style>' TO lt_html.
     APPEND 'body{font:14px Segoe UI,Arial;color:#314967;margin:14px}ul{list-style:none;padding-left:20px;border-left:1px solid #b8cde3;margin:0 0 0 9px}' TO lt_html.
@@ -1217,6 +1604,17 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     " '=' and '&', which made a normal query string unreadable.
     DATA(lv_up) = to_upper( lv_action ).
 
+    IF lv_up CP 'ACECALC_*'.
+      DATA(lv_num) = substring_after( val = lv_up sub = 'ACECALC_' ).
+      CHECK lv_num IS NOT INITIAL AND lv_num CO '0123456789' AND strlen( lv_num ) <= 9.
+      READ TABLE mt_formula INDEX CONV i( lv_num ) INTO DATA(ls_target).
+      CHECK sy-subrc = 0 AND ls_target-line > 0 AND mv_type = 'FORMULA'.
+      mo_viewer->mo_window->m_prg-include = ls_target-include.
+      mo_viewer->mo_window->set_program( CONV #( ls_target-include ) ).
+      mo_viewer->mo_window->set_program_line( CONV #( ls_target-line ) ).
+      mo_viewer->mo_window->set_nav_caption( CONV #( ls_target-include ) ).
+      RETURN.
+    ENDIF.
     IF lv_up CS 'ACEGO_'.
       SPLIT lv_up AT '_' INTO DATA(lv_g0) DATA(lv_gfrom) DATA(lv_gto).
       CHECK lv_gfrom CO '0123456789' AND lv_gfrom IS NOT INITIAL.
@@ -1393,7 +1791,9 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     DATA(lv_map) = xsdbool( mv_type = 'CMAP' ).
     DATA(lv_nav) = xsdbool( mv_scheme_only = abap_false ).
     DATA(lv_calls) = xsdbool( mv_type = 'CALLS' ).
-    DATA(lv_graph) = xsdbool( lv_map = abap_false OR mv_tree = abap_false ).
+    DATA(lv_graph) = xsdbool( mv_type <> 'FORMULA' AND ( lv_map = abap_false OR mv_tree = abap_false ) ).
+    mo_toolbar->set_button_visible( fcode = 'FORMULA' visible = lv_nav ).
+    mo_toolbar->set_button_info( fcode = 'FORMULA' text = COND #( WHEN mv_type = 'FORMULA' THEN '[Formula]' ELSE 'Formula' ) ).
     mo_toolbar->set_button_visible( fcode = 'MAP_LEVEL' visible = lv_map ).
     mo_toolbar->set_button_visible( fcode = 'MAP_VIEW' visible = lv_map ).
     mo_toolbar->set_button_visible( fcode = 'TEXT' visible = lv_graph ).
@@ -1412,8 +1812,12 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     mo_toolbar->set_button_visible( fcode = 'SCHEXP' visible = xsdbool( mv_type = 'SCHEME' ) ).
     mo_toolbar->set_button_visible( fcode = 'TOGGLE_CALC' visible = lv_calls ).
     mo_toolbar->set_button_visible( fcode = 'TOGGLE_PARAMS' visible = lv_calls ).
-    DATA(lv_depth_vis) = xsdbool( mv_type <> 'SCHEME' ).
-    mo_toolbar->set_button_visible( fcode = 'TOGGLE_EXT' visible = lv_depth_vis ).
+    DATA(lv_depth_vis) = xsdbool( mv_type <> 'SCHEME' AND mv_type <> 'FORMULA' ).
+    mo_toolbar->set_button_visible( fcode = 'TOGGLE_EXT' visible = lv_map ).
+    mo_toolbar->set_button_visible( fcode = 'NEWWIN' visible = lv_depth_vis ).
+    IF lv_calls = abap_true.
+      mo_toolbar->set_button_info( fcode = 'TOGGLE_CALC' text = CONV #( mo_viewer->mo_window->calc_caption( ) ) ).
+    ENDIF.
     mo_toolbar->set_button_visible( fcode = 'DEPTH_M' visible = lv_depth_vis ).
     mo_toolbar->set_button_visible( fcode = 'DEPTH' visible = lv_depth_vis ).
     mo_toolbar->set_button_visible( fcode = 'DEPTH_P' visible = lv_depth_vis ).
@@ -1422,13 +1826,21 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
   method REFRESH.
 
+      IF mv_type = 'FORMULA' AND ms_formula_pick-name IS INITIAL
+         AND ( lines( mo_viewer->mt_selected_var ) <> 1 OR mo_viewer->mt_selected_var[ 1 ]-eventname IS INITIAL ).
+        mv_type = 'CMAP'.
+      ENDIF.
       apply_toolbar_mode( ).
+      IF mv_type = 'FORMULA'.
+        show_formula( ).
+        RETURN.
+      ENDIF.
 
       CASE mv_type.
         WHEN 'CALLS'.
           steps_flow( i_direction   = mv_direction
                       i_with_params = mv_with_params
-                      i_calc_path   = mv_calc_path ).
+                      i_calc_path   = mo_viewer->mo_window->mv_calc_only ).
         WHEN 'CMAP'.
           class_map( i_direction = mv_direction ).
         WHEN 'SCHEME'.
@@ -1452,17 +1864,20 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
     IF i_calc_path = abap_true.
       DATA(lt_flow) = mo_viewer->get_code_flow( i_calc_path = abap_true ).
-      DATA lt_active_ev TYPE TABLE OF string WITH EMPTY KEY.
+      TYPES: BEGIN OF ty_active_unit,
+               include TYPE string,
+               class TYPE string,
+               ev_type TYPE string,
+               ev_name TYPE string,
+             END OF ty_active_unit.
+      DATA lt_active_units TYPE HASHED TABLE OF ty_active_unit WITH UNIQUE KEY include class ev_type ev_name.
       LOOP AT lt_flow INTO DATA(ls_fl) WHERE active_root = abap_true.
-        READ TABLE lt_active_ev WITH KEY table_line = ls_fl-ev_name TRANSPORTING NO FIELDS.
-        IF sy-subrc <> 0.
-          APPEND ls_fl-ev_name TO lt_active_ev.
-        ENDIF.
+        INSERT CORRESPONDING ty_active_unit( ls_fl ) INTO TABLE lt_active_units.
       ENDLOOP.
       DATA lt_kept LIKE lt_steps.
       LOOP AT lt_steps INTO DATA(ls_step).
-        READ TABLE lt_active_ev WITH KEY table_line = ls_step-eventname TRANSPORTING NO FIELDS.
-        IF sy-subrc = 0.
+        IF line_exists( lt_active_units[ include = ls_step-include class = ls_step-class
+                                        ev_type = ls_step-eventtype ev_name = ls_step-eventname ] ).
           APPEND ls_step TO lt_kept.
         ENDIF.
       ENDLOOP.

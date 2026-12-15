@@ -1007,6 +1007,7 @@ CLASS ZCL_ACE_RTTI_TREE IMPLEMENTATION.
         <sel>-eventname = i_ev_name.
         <sel>-i_sel     = abap_true.
       ENDIF.
+      mo_viewer->mo_window->update_calc_filter( ).
     ENDIF.
   endmethod.
 
@@ -1303,7 +1304,8 @@ METHOD expand_class.
           WHEN lv_p-type = 'I' THEN CONV #( icon_parameter_import )
           ELSE                      CONV #( icon_parameter_export ) ).
         add_node( i_name = lv_p-param i_icon = lv_picon i_rel = lv_mnode
-                  i_tree = VALUE #( value = lv_p-line include = lv_p-include var_name = lv_p-param ) ).
+                  i_tree = VALUE #( value = lv_p-line include = lv_p-include var_name = lv_p-param
+                                    program = lv_m-program class = i_class ev_type = 'METHOD' ev_name = lv_m-eventname ) ).
       ENDLOOP.
       IF lv_m-include IS NOT INITIAL.
         READ TABLE mo_viewer->mo_window->mt_calls
@@ -1467,7 +1469,8 @@ METHOD expand_lvars_form.
     LOOP AT mo_viewer->mo_window->ms_sources-t_vars INTO DATA(lv_v)
       WHERE program = i_program AND eventtype = 'FORM' AND eventname = i_form.
       add_node( i_name = lv_v-name i_icon = lv_v-icon i_rel = i_node_key
-                i_tree = VALUE #( value = lv_v-line include = lv_v-include var_name = lv_v-name ) ).
+                i_tree = VALUE #( value = lv_v-line include = lv_v-include var_name = lv_v-name
+                                  program = i_program class = lv_v-class ev_type = 'FORM' ev_name = i_form ) ).
     ENDLOOP.
   ENDMETHOD.
 

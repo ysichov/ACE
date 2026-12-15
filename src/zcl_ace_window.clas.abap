@@ -108,6 +108,8 @@ public section.
   data MT_WATCH type TT_WATCH .
   data MT_COVERAGE type TT_WATCH .
   data MV_CALC_ONLY type BOOLEAN .
+  methods calc_caption returning value(rv_text) type string.
+  methods update_calc_filter.
   data MS_SEL_CALL type ZCL_ACE=>TS_CALLS_LINE .
   types:
     BEGIN OF ts_code_context,
@@ -165,6 +167,8 @@ public section.
   methods CREATE_CODE_VIEWER .
     " Second toolbar above the source: Classic <-> HTML view toggle
   methods ADD_VIEW_TOOLBAR_BUTTONS .
+  data mv_pick_formula type abap_bool.
+  methods formula_at importing i_word type string i_line type i.
   methods HND_VIEW_TOOLBAR
     for event FUNCTION_SELECTED of CL_GUI_TOOLBAR
     importing
@@ -256,7 +260,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
        ( COND #( WHEN ZCL_ACE=>I_MERMAID_ACTIVE = abap_true
         THEN VALUE #( function = 'CMAP' icon = CONV #( icon_structure ) quickinfo = 'Classes, methods and execution flow' text = 'Map' ) ) )
        ( function = 'CODEMIX'     icon = CONV #( icon_wizard )              quickinfo = 'Full code flow sequence'          text = 'Code Flow' )
-       ( function = 'TOGGLE_CALC' icon = CONV #( icon_biw_formula )        quickinfo = 'Toggle: show all steps / only calculated' text = 'Show All Steps' )
+       ( function = 'TOGGLE_CALC' icon = CONV #( icon_biw_formula )        quickinfo = 'Filter Code Flow and Calls Flow. Double-click variables in the tree to select or clear.' text = 'All Steps' )
        ( function = 'HANDLERS'  icon = CONV #( icon_oo_event )            quickinfo = 'Event Handlers flow'              text = 'Handlers' )
        ( function = 'CODE'      icon = CONV #( icon_customer_warehouse )  quickinfo = 'Only Z'                           text = 'Only Z' )
        ( function = 'DEPTH_M'   icon = CONV #( icon_arrow_left )          quickinfo = 'Decrease depth'                   text = '' )
@@ -377,6 +381,9 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
       ( function = 'SCHEME' icon = CONV #( icon_structure )
         quickinfo = 'Mermaid scheme of the control structure of this source'
         text = 'Scheme' )
+      ( function = 'PICK_FORMULA' icon = CONV #( icon_biw_formula )
+        quickinfo = 'Classic: select a variable first. HTML: click a variable after pressing Formula.'
+        text = 'Formula' )
       ( function = 'SKELETON' icon = CONV #( icon_text_act )
         quickinfo = 'Text skeleton of this unit: structure, calls and DB access with line numbers'
         text = 'Skeleton' ) ).
@@ -389,7 +396,66 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD formula_at.
+    DATA(lv_name) = to_upper( i_word ).
+    CONDENSE lv_name.
+    REPLACE FIRST OCCURRENCE OF REGEX '^(DATA|FINAL)\(([^)]+)\)$' IN lv_name WITH '$2'.
+    FIND REGEX '^([A-Z_][A-Z0-9_]*|<[A-Z0-9_]+>)(-[A-Z0-9_]+)*$' IN lv_name.
+    IF sy-subrc <> 0.
+      MESSAGE 'Select one variable or structure component' TYPE 'S' DISPLAY LIKE 'I'.
+      RETURN.
+    ENDIF.
+    READ TABLE ms_sources-tt_progs ASSIGNING FIELD-SYMBOL(<src>) WITH KEY include = m_prg-include.
+    CHECK sy-subrc = 0.
+    DATA(lr_keys) = REF #( <src>-t_keywords ).
+    IF <src>-v_keywords IS NOT INITIAL. lr_keys = REF #( <src>-v_keywords ). ENDIF.
+    DATA lv_start TYPE i.
+    DATA lv_stop TYPE i.
+    LOOP AT lr_keys->* INTO DATA(ls_kw).
+      DATA(lv_row) = COND i( WHEN ls_kw-v_line > 0 THEN ls_kw-v_line ELSE ls_kw-line ).
+      IF lv_row > i_line. EXIT. ENDIF.
+      CASE ls_kw-name.
+        WHEN 'METHOD' OR 'FORM'. lv_start = ls_kw-index.
+        WHEN 'ENDMETHOD' OR 'ENDFORM'. CLEAR lv_start.
+      ENDCASE.
+      lv_stop = ls_kw-index.
+    ENDLOOP.
+    READ TABLE ms_sources-tt_calls_line INTO DATA(ls_owner) WITH KEY include = m_prg-include index = lv_start.
+    IF sy-subrc <> 0 OR lv_start = 0.
+      MESSAGE 'Select a variable inside a method or FORM implementation' TYPE 'S' DISPLAY LIKE 'I'.
+      RETURN.
+    ENDIF.
+    IF mo_mermaid IS INITIAL OR mo_mermaid->mo_box IS INITIAL.
+      mo_mermaid = NEW zcl_ace_mermaid( io_debugger = mo_viewer i_type = 'FORMULA' ).
+    ENDIF.
+    CHECK mo_mermaid->mo_box IS BOUND.
+    mo_mermaid->ms_formula_pick = VALUE #( name = lv_name include = m_prg-include class = ls_owner-class
+      eventtype = ls_owner-eventtype eventname = ls_owner-eventname line = lv_stop ).
+    mo_mermaid->mv_type = 'FORMULA'.
+    mo_mermaid->refresh( ).
+    mo_mermaid->mo_box->set_focus( mo_mermaid->mo_box ).
+  ENDMETHOD.
+
   METHOD hnd_view_toolbar.
+    IF fcode = 'PICK_FORMULA'.
+      IF mv_html_mode = abap_true.
+        mv_pick_formula = xsdbool( mv_pick_formula = abap_false ).
+        mo_view_toolbar->set_button_info( fcode = 'PICK_FORMULA'
+          text = COND #( WHEN mv_pick_formula = abap_true THEN 'Pick variable' ELSE 'Formula' ) ).
+      ELSE.
+        DATA lv_selected TYPE string.
+        DATA lv_from TYPE i.
+        mo_code_viewer->get_selection_pos( IMPORTING from_line = lv_from EXCEPTIONS OTHERS = 1 ).
+        mo_code_viewer->get_selected_text_as_stream( IMPORTING selected_text = lv_selected EXCEPTIONS OTHERS = 1 ).
+        cl_gui_cfw=>flush( ).
+        formula_at( i_word = lv_selected i_line = lv_from ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mv_pick_formula = abap_true.
+      CLEAR mv_pick_formula.
+      mo_view_toolbar->set_button_info( fcode = 'PICK_FORMULA' text = 'Formula' ).
+    ENDIF.
     IF fcode = 'SKELETON'.
       " The compressed form of the unit, for reading or handing to an LLM
       ensure_calls_parsed( ).
@@ -682,6 +748,12 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
       ENDCASE.
     ENDLOOP.
     CHECK lv_line > 0.
+    IF lv_action = 'NAV' AND mv_pick_formula = abap_true.
+      CLEAR mv_pick_formula.
+      mo_view_toolbar->set_button_info( fcode = 'PICK_FORMULA' text = 'Formula' ).
+      formula_at( i_word = lv_word i_line = lv_line ).
+      RETURN.
+    ENDIF.
     IF lv_action = 'BP'.
       toggle_breakpoint( i_line = lv_line i_external = lv_ctrl ).
     ELSE.
@@ -689,6 +761,31 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
+
+  METHOD calc_caption.
+    rv_text = COND #( WHEN mv_calc_only = abap_true THEN 'Only Calculated' ELSE 'All Steps' ).
+    CASE lines( mo_viewer->mt_selected_var ).
+      WHEN 0. RETURN.
+      WHEN 1. rv_text = |{ rv_text } ({ mo_viewer->mt_selected_var[ 1 ]-name })|.
+      WHEN OTHERS. rv_text = |{ rv_text } ({ lines( mo_viewer->mt_selected_var ) } vars)|.
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD update_calc_filter.
+    IF mo_toolbar IS BOUND.
+      mo_toolbar->set_button_info( fcode = 'TOGGLE_CALC' text = CONV #( calc_caption( ) ) ).
+    ENDIF.
+    IF mo_mermaid IS BOUND AND mo_mermaid->mo_box IS BOUND
+       AND ( mo_mermaid->mv_type = 'CALLS' OR ( mo_mermaid->mv_type = 'FORMULA' AND mo_mermaid->ms_formula_pick-name IS INITIAL ) ).
+      mo_mermaid->refresh( ).
+    ENDIF.
+    IF m_prg-include = 'Code_Flow_Mix'.
+      CLEAR: mt_steps, m_step, mt_calls.
+      apply_depth( ).
+      mo_viewer->get_code_mix( i_calc_path = mv_calc_only ).
+      show_stack( ).
+    ENDIF.
+  ENDMETHOD.
 
   METHOD hnd_toolbar.
     CONSTANTS: c_mask TYPE x VALUE '01'.
@@ -773,19 +870,8 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
         mo_viewer->mo_window->show_stack( ).
 
       WHEN 'TOGGLE_CALC'.
-        mv_calc_only = COND #( WHEN mv_calc_only = abap_true THEN abap_false ELSE abap_true ).
-        mo_toolbar->set_button_info(
-          EXPORTING fcode = 'TOGGLE_CALC'
-                    text  = COND #( WHEN mv_calc_only = abap_true
-                                    THEN 'Only Calculated'
-                                    ELSE 'Show All Steps' ) ).
-        " Re-run current view with new filter if Code Flow is active
-        IF mo_viewer->mo_window->m_prg-include = 'Code_Flow_Mix'.
-          CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
-          apply_depth( ).
-          mo_viewer->get_code_mix( i_calc_path = mv_calc_only ).
-          mo_viewer->mo_window->show_stack( ).
-        ENDIF.
+        mv_calc_only = xsdbool( mv_calc_only = abap_false ).
+        update_calc_filter( ).
 
       WHEN 'HANDLERS'.
         CLEAR: mt_steps, m_step, mo_viewer->mo_window->mt_calls.
