@@ -422,8 +422,31 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     ENDLOOP.
     READ TABLE ms_sources-tt_calls_line INTO DATA(ls_owner) WITH KEY include = m_prg-include index = lv_start.
     IF sy-subrc <> 0 OR lv_start = 0.
-      MESSAGE 'Select a variable inside a method or FORM implementation' TYPE 'S' DISPLAY LIKE 'I'.
-      RETURN.
+      CLEAR ls_owner.
+      LOOP AT ms_sources-t_events INTO DATA(ls_event)
+        WHERE include = m_prg-include AND stmnt_from <= lv_stop AND stmnt_to >= lv_stop.
+        ls_owner-program = ls_event-program.
+        ls_owner-eventtype = 'EVENT'.
+        ls_owner-eventname = ls_event-name.
+        EXIT.
+      ENDLOOP.
+      IF ls_owner-eventname IS INITIAL.
+        MESSAGE 'Pick a variable inside a report event, method or FORM' TYPE 'S' DISPLAY LIKE 'I'.
+        RETURN.
+      ENDIF.
+      " Populate the called implementations without changing the current flow.
+      DATA(lt_saved_steps) = mt_steps.
+      DATA(lt_saved_calls) = mt_calls.
+      DATA(lt_saved_stack) = mt_stack.
+      DATA(lv_saved_step) = m_step.
+      CLEAR: mt_steps, mt_calls, mt_stack, m_step.
+      zcl_ace_source_parser=>code_execution_scanner(
+        i_program = ls_owner-program i_include = m_prg-include
+        i_evtype = 'EVENT' i_evname = ls_owner-eventname io_walk = me ).
+      mt_steps = lt_saved_steps.
+      mt_calls = lt_saved_calls.
+      mt_stack = lt_saved_stack.
+      m_step = lv_saved_step.
     ENDIF.
     IF mo_mermaid IS INITIAL OR mo_mermaid->mo_box IS INITIAL.
       mo_mermaid = NEW zcl_ace_mermaid( io_debugger = mo_viewer i_type = 'FORMULA' ).

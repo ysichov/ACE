@@ -3212,8 +3212,31 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     ENDLOOP.
     READ TABLE ms_sources-tt_calls_line INTO DATA(ls_owner) WITH KEY include = m_prg-include index = lv_start.
     IF sy-subrc <> 0 OR lv_start = 0.
-      MESSAGE 'Select a variable inside a method or FORM implementation' TYPE 'S' DISPLAY LIKE 'I'.
-      RETURN.
+      CLEAR ls_owner.
+      LOOP AT ms_sources-t_events INTO DATA(ls_event)
+        WHERE include = m_prg-include AND stmnt_from <= lv_stop AND stmnt_to >= lv_stop.
+        ls_owner-program = ls_event-program.
+        ls_owner-eventtype = 'EVENT'.
+        ls_owner-eventname = ls_event-name.
+        EXIT.
+      ENDLOOP.
+      IF ls_owner-eventname IS INITIAL.
+        MESSAGE 'Pick a variable inside a report event, method or FORM' TYPE 'S' DISPLAY LIKE 'I'.
+        RETURN.
+      ENDIF.
+      " Populate the called implementations without changing the current flow.
+      DATA(lt_saved_steps) = mt_steps.
+      DATA(lt_saved_calls) = mt_calls.
+      DATA(lt_saved_stack) = mt_stack.
+      DATA(lv_saved_step) = m_step.
+      CLEAR: mt_steps, mt_calls, mt_stack, m_step.
+      zcl_ace_source_parser=>code_execution_scanner(
+        i_program = ls_owner-program i_include = m_prg-include
+        i_evtype = 'EVENT' i_evname = ls_owner-eventname io_walk = me ).
+      mt_steps = lt_saved_steps.
+      mt_calls = lt_saved_calls.
+      mt_stack = lt_saved_stack.
+      m_step = lv_saved_step.
     ENDIF.
     IF mo_mermaid IS INITIAL OR mo_mermaid->mo_box IS INITIAL.
       mo_mermaid = NEW zcl_ace_mermaid( io_debugger = mo_viewer i_type = 'FORMULA' ).
@@ -16294,13 +16317,19 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     " Keep statement boundaries, call bindings and token boundaries intact.
     " Walk implementations only. A declaration can share the method name.
     DATA(lt_units) = lo_win->ms_sources-tt_calls_line.
+    LOOP AT lo_win->ms_sources-t_events INTO DATA(ls_event)
+      WHERE include = ls_model-inc AND name = ls_model-name.
+      CHECK ls_model-kind = 'EVENT'.
+      APPEND VALUE #( program = ls_event-program include = ls_event-include eventtype = 'EVENT'
+                      eventname = ls_event-name index = ls_event-stmnt_from end_idx = ls_event-stmnt_to ) TO lt_units.
+    ENDLOOP.
     SORT lt_units BY include index class eventtype eventname.
     DELETE ADJACENT DUPLICATES FROM lt_units COMPARING include index class eventtype eventname.
-    LOOP AT lt_units INTO DATA(ls_unit) WHERE index > 0 AND ( eventtype = 'METHOD' OR eventtype = 'FORM' ).
+    LOOP AT lt_units INTO DATA(ls_unit) WHERE index > 0 AND ( eventtype = 'METHOD' OR eventtype = 'FORM' OR eventtype = 'EVENT' ).
       READ TABLE lo_win->ms_sources-tt_progs ASSIGNING FIELD-SYMBOL(<src>) WITH KEY include = ls_unit-include.
       CHECK sy-subrc = 0 AND <src>-scan IS BOUND.
       READ TABLE <src>-t_keywords WITH KEY index = ls_unit-index INTO DATA(ls_start).
-      CHECK sy-subrc = 0 AND ls_start-name = ls_unit-eventtype.
+      CHECK sy-subrc = 0 AND ( ls_unit-eventtype = 'EVENT' OR ls_start-name = ls_unit-eventtype ).
       DATA(lv_first) = sy-tabix + 1.
       APPEND INITIAL LINE TO ls_model-units ASSIGNING FIELD-SYMBOL(<unit>).
       <unit>-cls = ls_unit-class.
@@ -16309,6 +16338,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       <unit>-prog = ls_unit-program.
       <unit>-inc = ls_unit-include.
       LOOP AT <src>-t_keywords ASSIGNING FIELD-SYMBOL(<key>) FROM lv_first.
+        IF ls_unit-eventtype = 'EVENT' AND <key>-index > ls_unit-end_idx. EXIT. ENDIF.
         IF <key>-name = 'ENDMETHOD' OR <key>-name = 'ENDFORM' OR <key>-name = 'METHOD' OR <key>-name = 'FORM'.
           EXIT.
         ENDIF.
@@ -16327,6 +16357,15 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         <stmt>-id = lines( mt_formula ).
         <stmt>-line = <key>-line.
         <stmt>-calls = <key>-tt_calls.
+        " A report call may have been parsed before the class signature was loaded.
+        LOOP AT <stmt>-calls ASSIGNING FIELD-SYMBOL(<call>) WHERE event = 'METHOD'.
+          CHECK NOT line_exists( <call>-bindings[ dir = 'E' ] ).
+          READ TABLE lo_win->ms_sources-t_params INTO DATA(ls_return)
+            WITH KEY class = <call>-class event = 'METHOD' name = <call>-name type = 'R'.
+          IF sy-subrc = 0.
+            APPEND VALUE #( dir = 'E' inner = ls_return-param ) TO <call>-bindings.
+          ENDIF.
+        ENDLOOP.
         LOOP AT <src>-scan->tokens INTO DATA(ls_token) FROM <key>-from TO <key>-to.
           CHECK ls_token-str <> '.' AND ls_token-str IS NOT INITIAL.
           APPEND CONV string( ls_token-str ) TO <stmt>-t.
@@ -16439,6 +16478,14 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `  }` TO lt_js.
     APPEND `  function rhs(s,parts,ctx,depth,suffix) {` TO lt_js.
     APPEND `    var kids=[], result=[], used={};` TO lt_js.
+    APPEND `    // The scanner may combine the closing parenthesis and the method selector.` TO lt_js.
+    APPEND `    if(parts[0]==='NEW'){` TO lt_js.
+    APPEND `      var chain=parts.join(' ').match(/^NEW ([\w/]+) *\( *\) *-> *([\w~]+) *\( *(.*)$/);` TO lt_js.
+    APPEND `      if(chain){` TO lt_js.
+    APPEND `        var at=parts.findIndex(function(t){return t.indexOf(chain[2]+'(')>=0;});` TO lt_js.
+    APPEND `        if(at>0)parts=[chain[1]+'=>'+chain[2]+'('].concat(parts.slice(at+1));` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `    }` TO lt_js.
     APPEND `    for(var i=0;i<parts.length;i++){` TO lt_js.
     APPEND `      var t=parts[i], x=clean(t);` TO lt_js.
     APPEND `      if(/\($/.test(t)&&t!=='('){` TO lt_js.
