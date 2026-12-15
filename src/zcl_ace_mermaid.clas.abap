@@ -151,8 +151,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
           lv_rt      TYPE i,
           lv_sel     TYPE i,
           lv_sel_id  TYPE string,
-          lv_ext_seq TYPE i,
-          lv_sgseq   TYPE i.
+          lv_ext_seq TYPE i.
 
     direction = COND string( WHEN i_direction IS NOT INITIAL THEN i_direction ELSE 'LR' ).
     CLEAR mt_node_map.
@@ -751,10 +750,9 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       ENDLOOP.
     ELSE.
       LOOP AT lt_cls INTO lv_cls.
-        lv_sgseq = lv_sgseq + 1.
         DATA(lv_title) = replace( val = COND string( WHEN lv_cls IS NOT INITIAL THEN lv_cls ELSE 'GLOBAL' )
                                   sub = `~` with = `-` ).
-        mm_string = |{ mm_string }  subgraph SG{ lv_sgseq }["{ lv_title }"]\n|.
+        lv_title = zcl_ace_flow=>clean_label( lv_title ).
         LOOP AT lt_meth INTO ls_meth.
           CHECK COND string( WHEN ls_meth-disp_class IS NOT INITIAL THEN ls_meth-disp_class ELSE ls_meth-class ) = lv_cls.
           IF lv_sel > 0 AND ls_meth-node_id <> lv_sel_id
@@ -768,11 +766,24 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
           DATA(lv_node_label2) = COND string( WHEN ls_meth-disp_name IS NOT INITIAL THEN ls_meth-disp_name
                                               WHEN ls_meth-name IS NOT INITIAL THEN ls_meth-name
                                               ELSE ls_meth-node_id ).
-          lv_node_label2 = zcl_ace_flow=>clean_label( replace( val = lv_node_label2 sub = `~` with = `-` ) ).
-          mm_string = |{ mm_string }    { ls_meth-node_id }["{ lv_node_label2 }"]\n|.
+          " Keep the owner visible without routing edges through cluster borders.
+          DATA(lv_qualified) = lv_node_label2.
+          IF lv_node_label2 CS '~'.
+            lv_node_label2 = substring_after( val = lv_node_label2 sub = '~' ).
+            LOOP AT lt_meth INTO DATA(ls_other) WHERE class = ls_meth-class AND name <> ls_meth-name.
+              IF ls_other-name = lv_node_label2 OR substring_after( val = ls_other-name sub = '~' ) = lv_node_label2.
+                lv_node_label2 = lv_qualified.
+                EXIT.
+              ENDIF.
+            ENDLOOP.
+          ENDIF.
+          lv_node_label2 = zcl_ace_flow=>clean_label( lv_node_label2 ).
+          DATA(lv_style) = COND string( WHEN ls_meth-node_id = lv_sel_id THEN 'focus' ELSE 'unit' ).
+          mm_string = |{ mm_string }  { ls_meth-node_id }["{ lv_title }<br/>{ lv_node_label2 }"]:::{ lv_style }\n|.
         ENDLOOP.
-        mm_string = |{ mm_string }  end\n|.
       ENDLOOP.
+      mm_string = |{ mm_string }classDef unit fill:#F0F6FF,stroke:#6485AB,color:#142F50\n|.
+      mm_string = |{ mm_string }classDef focus fill:#174B83,stroke:#10345C,color:#FFFFFF\n|.
     ENDIF.
 
     IF mv_show_ext = abap_true.
@@ -1051,6 +1062,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
       TRY.
           IF mo_diagram IS INITIAL.
+            CLEAR mv_click_registered.
             CREATE OBJECT mo_diagram TYPE ('ZCL_WD_GUI_MERMAID_JS_DIAGRAM')
               EXPORTING parent = mo_mm_container hide_scrollbars = abap_false.
             " Raise mermaid limits so large package graphs still render, and
@@ -1102,15 +1114,12 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     " HTML control turns into the SAPEVENT event with the node id as parameter.
     LOOP AT mt_node_map INTO DATA(ls_nm).
       CHECK ls_nm-node_id IS NOT INITIAL.
-      rv_mm_string = |{ rv_mm_string }\nclick { ls_nm-node_id } "sapevent:ACENODE?id={ ls_nm-node_id }" _self|.
+      rv_mm_string = |{ rv_mm_string }\nclick { ls_nm-node_id } "sapevent:acenode_{ ls_nm-node_id }" _self|.
     ENDLOOP.
   endmethod.
 
 
   method ON_NODE_CLICK.
-    " Depending on the SAPEVENTWITHQUESTMARK feature the control puts the
-    " query either in getdata (action='ACENODE') or leaves it in action
-    " (action='ACENODE?id=..'), so accept both and parse defensively.
     DATA(lv_action) = CONV string( action ).
 
     " Branch scheme. The line numbers travel inside the action name
@@ -1141,7 +1150,10 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
     DATA lv_id TYPE string.
     DATA(lv_src) = |{ lv_action } { getdata }|.
-    IF lv_src CS 'id='.
+    " As for ACEGO, avoid percent-encoded query separators. Accept older links too.
+    IF lv_up CS 'ACENODE_'.
+      lv_id = substring_after( val = lv_up sub = 'ACENODE_' ).
+    ELSEIF lv_src CS 'id='.
       lv_id = substring_after( val = lv_src sub = 'id=' ).
       IF lv_id CS '&'. SPLIT lv_id AT '&' INTO lv_id DATA(lv_rest). ENDIF.
       IF lv_id CS ` `. SPLIT lv_id AT ` ` INTO lv_id lv_rest. ENDIF.
