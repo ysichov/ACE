@@ -121,6 +121,7 @@ INTERFACE zif_ace_parse_data.
   " --- vars ---
   TYPES:
     BEGIN OF ts_vars,
+      factory   TYPE string,
       program   TYPE program,
       include   TYPE program,
       class     TYPE string,
@@ -1717,6 +1718,12 @@ private section.
     changing
       !CS_SOURCE type ZIF_ACE_PARSE_DATA=>TS_PARSE_DATA .
   " Linear scan: recognises obj->meth( / cls=>meth( / NEW cls( and collects BINDINGS
+  METHODS factory_targets
+    IMPORTING is_source TYPE zif_ace_parse_data=>ts_parse_data
+              i_program TYPE program
+              is_call TYPE zif_ace_parse_data=>ts_calls
+    RETURNING VALUE(rt_calls) TYPE zif_ace_parse_data=>tt_calls.
+
   methods COLLECT_METHOD_CALLS
     importing
       !IO_SCAN type ref to CL_CI_SCAN
@@ -1849,7 +1856,8 @@ protected section.
     DATA mv_in_impl    TYPE abap_bool.
 
     METHODS append_var
-      IMPORTING i_name    TYPE string
+      IMPORTING i_factory TYPE string OPTIONAL
+                i_name    TYPE string
                 i_type    TYPE string
                 i_icon    TYPE salv_de_tree_image
                 i_line    TYPE i
@@ -10909,7 +10917,7 @@ ENDCLASS.
 CLASS ZCL_ACE_PARSE_VARS IMPLEMENTATION.
   METHOD zif_ace_stmt_handler~handle.
 
-    data: lv_kw(20).
+    DATA lv_kw TYPE string.
     READ TABLE io_scan->statements INDEX i_stmt_idx INTO DATA(stmt).
     CHECK sy-subrc = 0.
     READ TABLE io_scan->tokens INDEX stmt-from INTO DATA(kw_tok).
@@ -10997,7 +11005,7 @@ WHEN OTHERS.
 
         " Check for an inline declaration: DATA( varname )
         "IF lv_name+0(1) = '(' OR lv_kw = 'DATA' AND lv_name CS '('.
-        IF lv_kw+0(5) = 'DATA('.
+        IF lv_kw CP 'DATA(*'.
           " Variable name inside the parentheses
           DATA(lv_inline_name) = lv_kw.
 
@@ -11014,46 +11022,39 @@ WHEN OTHERS.
           ENDIF.
           CHECK lv_inline_name IS NOT INITIAL.
 
-          " Look for the type: NEW ClassName( or CAST ClassName(
-          DATA lv_new_next TYPE abap_bool.
-          DATA lv_cast_next TYPE abap_bool.
-          DATA lv_inline_added TYPE abap_bool.
-          LOOP AT io_scan->tokens FROM stmt-from TO stmt-to INTO DATA(dtok_i).
-            DATA(lv_up_i) = to_upper( dtok_i-str ).
-            IF lv_new_next = abap_true OR lv_cast_next = abap_true.
-              DATA(lv_cls_inline) = dtok_i-str.
-              REPLACE ALL OCCURRENCES OF '(' IN lv_cls_inline WITH ''.
-              IF lv_cls_inline IS NOT INITIAL AND lv_cls_inline <> '#'.
-                append_var( EXPORTING i_name    = conv #( lv_inline_name )
-                                      i_type    = to_upper( lv_cls_inline )
-                                      i_icon    = resolve_icon( i_type = lv_cls_inline i_ref = abap_true )
-                                      i_line    = lv_line
-                                      i_program = i_program
-                                      i_include = i_include
-                            CHANGING  cs_source = cs_source ).
-                lv_inline_added = abap_true.
-              ENDIF.
-              EXIT.
+          " Inspect the outer expression only. A nested NEW belongs to an argument.
+          DATA lv_factory TYPE string.
+          DATA(lv_rhs) = stmt-from + 1.
+          IF lv_kw = 'DATA('.
+            lv_rhs += 1.
+            IF lv_rhs <= stmt-to AND io_scan->tokens[ lv_rhs ]-str = ')'.
+              lv_rhs += 1.
             ENDIF.
-            IF lv_up_i = 'NEW' OR lv_up_i = 'CAST'.
-              IF lv_up_i = 'NEW'.  lv_new_next  = abap_true. ENDIF.
-              IF lv_up_i = 'CAST'. lv_cast_next = abap_true. ENDIF.
-            ENDIF.
-          ENDLOOP.
-          " Plain DATA(lv_x) = expr — type unknown, but still register the variable
-          IF lv_inline_added = abap_false.
-            append_var( EXPORTING i_name    = conv #( lv_inline_name )
-                                  i_type    = ''
-                                  i_icon    = resolve_icon( i_type = '' i_ref = abap_false )
-                                  i_line    = lv_line
-                                  i_program = i_program
-                                  i_include = i_include
-                        CHANGING  cs_source = cs_source ).
           ENDIF.
+          IF lv_rhs < stmt-to AND io_scan->tokens[ lv_rhs ]-str = '='.
+            lv_rhs += 1.
+            DATA(lv_expr) = io_scan->tokens[ lv_rhs ]-str.
+            IF ( lv_expr = 'NEW' OR lv_expr = 'CAST' ) AND lv_rhs < stmt-to.
+              DATA(lv_token) = io_scan->tokens[ lv_rhs + 1 ]-str.
+              FIND REGEX '^([A-Z0-9_/]+)\(' IN lv_token SUBMATCHES lv_type.
+              lv_ref = xsdbool( lv_type IS NOT INITIAL ).
+            ELSE.
+              FIND REGEX '^(([A-Z0-9_/]+=>|ME->)?[A-Z0-9_/]+)\(' IN lv_expr SUBMATCHES lv_factory.
+            ENDIF.
+          ENDIF.
+          append_var( EXPORTING i_factory = lv_factory
+                                i_name    = lv_inline_name
+                                i_type    = lv_type
+                                i_icon    = resolve_icon( i_type = lv_type i_ref = lv_ref )
+                                i_line    = lv_line
+                                i_program = i_program
+                                i_include = i_include
+                      CHANGING  cs_source = cs_source ).
           RETURN.
         ENDIF.
 
         " Plain DATA varname TYPE ...
+        CHECK lv_kw = 'DATA' OR lv_kw = 'CLASS-DATA' OR lv_kw = 'STATICS'.
         LOOP AT io_scan->tokens FROM stmt-from + 2 TO stmt-to INTO dtok.
           IF dtok-str = 'TYPE' OR dtok-str = 'LIKE'.
             lv_after_type = abap_true. CONTINUE.
@@ -11085,6 +11086,7 @@ WHEN OTHERS.
       TRANSPORTING NO FIELDS.
     IF sy-subrc <> 0.
       INSERT VALUE zif_ace_parse_data=>ts_vars(
+        factory   = i_factory
         program   = i_program
         include   = i_include
         class     = mv_class_name
@@ -12065,6 +12067,77 @@ CLASS ZCL_ACE_PARSE_CALLS IMPLEMENTATION.
     ENDIF.
     rv_builtin = xsdbool( mv_builtin_funcs CS | { i_name } | ).
   ENDMETHOD.
+  METHOD factory_targets.
+    " Resolve only an inline factory result in the caller's own scope.
+    READ TABLE is_source-t_vars INTO DATA(ls_var)
+      WITH KEY program = i_program class = mv_class_name
+               eventtype = mv_event_type eventname = mv_event_name name = is_call-outer.
+    CHECK sy-subrc = 0 AND ls_var-factory IS NOT INITIAL.
+    DATA(lv_owner) = mv_class_name.
+    DATA(lv_method) = ls_var-factory.
+    IF lv_method CS '=>'.
+      SPLIT ls_var-factory AT '=>' INTO lv_owner lv_method.
+    ELSEIF lv_method CP 'ME->*'.
+      lv_method = substring( val = lv_method off = 4 ).
+    ENDIF.
+    CHECK lv_owner IS NOT INITIAL AND strlen( lv_owner ) <= 30.
+    cl_abap_typedescr=>describe_by_name(
+      EXPORTING p_name = lv_owner RECEIVING p_descr_ref = DATA(lo_desc)
+      EXCEPTIONS OTHERS = 1 ).
+    CHECK sy-subrc = 0 AND lo_desc IS INSTANCE OF cl_abap_classdescr.
+    DATA(lo_class) = CAST cl_abap_classdescr( lo_desc ).
+    READ TABLE lo_class->methods INTO DATA(ls_method) WITH KEY name = lv_method.
+    CHECK sy-subrc = 0.
+    READ TABLE ls_method-parameters INTO DATA(ls_result)
+      WITH KEY parm_kind = cl_abap_objectdescr=>returning.
+    CHECK sy-subrc = 0 AND ls_result-type_kind = cl_abap_typedescr=>typekind_oref.
+    lo_class->get_method_parameter_type(
+      EXPORTING p_method_name = ls_method-name p_parameter_name = ls_result-name
+      RECEIVING p_descr_ref = DATA(lo_param) EXCEPTIONS OTHERS = 1 ).
+    CHECK sy-subrc = 0 AND lo_param IS INSTANCE OF cl_abap_refdescr.
+    DATA(lo_target) = CAST cl_abap_refdescr( lo_param )->get_referenced_type( ).
+    DATA(ls_call) = is_call.
+    IF lo_target IS INSTANCE OF cl_abap_classdescr.
+      ls_call-class = lo_target->get_relative_name( ).
+      APPEND ls_call TO rt_calls.
+      RETURN.
+    ENDIF.
+    CHECK lo_target IS INSTANCE OF cl_abap_intfdescr.
+    IF ls_call-name NS '~'.
+      ls_call-name = |{ lo_target->get_relative_name( ) }~{ is_call-name }|.
+    ENDIF.
+
+    " Keep every direct assignment to RETURNING across CASE / IF branches.
+    DATA ls_key TYPE seoclskey.
+    DATA lt_includes TYPE seop_methods_w_include.
+    ls_key-clsname = lv_owner.
+    CALL FUNCTION 'SEO_CLASS_GET_METHOD_INCLUDES'
+      EXPORTING clskey = ls_key IMPORTING includes = lt_includes
+      EXCEPTIONS OTHERS = 1.
+    CHECK sy-subrc = 0.
+    READ TABLE lt_includes INTO DATA(ls_inc) WITH KEY cpdkey-cpdname = lv_method.
+    CHECK sy-subrc = 0.
+    DATA lt_source TYPE string_table.
+    READ REPORT ls_inc-incname INTO lt_source STATE 'A'.
+    CHECK sy-subrc = 0.
+    DATA lt_tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY.
+    DATA lt_stmts TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
+    SCAN ABAP-SOURCE lt_source TOKENS INTO lt_tokens STATEMENTS INTO lt_stmts.
+    CHECK sy-subrc = 0.
+    LOOP AT lt_stmts INTO DATA(ls_stmt).
+      CHECK ls_stmt-to >= ls_stmt-from + 3.
+      CHECK lt_tokens[ ls_stmt-from ]-str = ls_result-name
+        AND lt_tokens[ ls_stmt-from + 1 ]-str = '='
+        AND lt_tokens[ ls_stmt-from + 2 ]-str = 'NEW'.
+      DATA(lv_token) = lt_tokens[ ls_stmt-from + 3 ]-str.
+      FIND REGEX '^([A-Z0-9_/]+)\($' IN lv_token SUBMATCHES ls_call-class.
+      CHECK sy-subrc = 0 AND strlen( ls_call-class ) <= 30.
+      IF NOT line_exists( rt_calls[ class = ls_call-class ] ).
+        APPEND ls_call TO rt_calls.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
 METHOD collect_method_calls.
     DATA lv_tstr     TYPE string.
     DATA lv_arrow    TYPE string.
@@ -12260,7 +12333,7 @@ METHOD collect_method_calls.
         " Multi-level access: obj->attr->meth( / cls=>attr->meth(
         lv_rtype = resolve_chain(
           is_source = cs_source i_program = i_program
-          i_evtype  = lv_c-event i_evname = mv_event_name
+          i_evtype  = mv_event_type i_evname = mv_event_name
           i_chain   = lv_left ).
         lv_c-class = lv_rtype.
         lv_c-outer = lv_left.
@@ -12268,7 +12341,7 @@ METHOD collect_method_calls.
       ELSE.
         lv_rtype = resolve_var_type(
           is_source = cs_source i_program = i_program
-          i_evtype  = lv_c-event i_evname = mv_event_name
+          i_evtype  = mv_event_type i_evname = mv_event_name
           i_varname = lv_left   i_class   = mv_class_name ).
         IF lv_rtype IS NOT INITIAL.
           lv_c-class = lv_rtype.
@@ -12414,6 +12487,14 @@ METHOD collect_method_calls.
       ENDIF.
 
       lv_c-bindings = lt_bind.
+      IF lv_c-class IS INITIAL AND lv_c-outer IS NOT INITIAL AND lv_arrow = '->'.
+        DATA(lt_targets) = factory_targets( is_source = cs_source i_program = i_program is_call = lv_c ).
+        IF lt_targets IS NOT INITIAL.
+          APPEND LINES OF lt_targets TO ct_calls.
+          lv_ti += 1.
+          CONTINUE.
+        ENDIF.
+      ENDIF.
       APPEND lv_c TO ct_calls.
       lv_ti = lv_ti + 1.
     ENDWHILE.
@@ -12745,7 +12826,7 @@ METHOD collect_method_calls.
         IF lv_co_class IS INITIAL.
           lv_co_class = resolve_var_type(
             is_source = cs_source i_program = i_program
-            i_evtype  = 'METHOD' i_evname = mv_event_name i_varname = lv_co_var
+            i_evtype  = mv_event_type i_evname = mv_event_name i_varname = lv_co_var
             i_class   = mv_class_name ).
         ENDIF.
 
@@ -12757,7 +12838,7 @@ METHOD collect_method_calls.
             WHEN lv_co_pref = 'ME' OR lv_co_pref = 'SUPER' THEN mv_class_name
             ELSE resolve_var_type(
               is_source = cs_source i_program = i_program
-              i_evtype  = 'METHOD' i_evname = mv_event_name i_varname = lv_co_pref
+              i_evtype  = mv_event_type i_evname = mv_event_name i_varname = lv_co_pref
               i_class   = mv_class_name ) ).
           IF lv_co_owner IS NOT INITIAL.
             LOOP AT cs_source-t_vars INTO DATA(ls_co_attr)
@@ -13427,7 +13508,7 @@ CLASS ZCL_ACE_PARSER IMPLEMENTATION.
         ELSE '' ).
 
         IF lv_vars_class IS NOT INITIAL.
-          IF lv_interface IS NOT INITIAL OR lv_section IS NOT INITIAL.
+          IF lv_interface IS NOT INITIAL OR lv_section IS NOT INITIAL OR lv_eventtype = 'METHOD'.
             lo_vars->zif_ace_stmt_handler~handle(
               EXPORTING io_scan = lo_scan i_stmt_idx = lv_kw_idx
                 i_program = i_program i_include = i_include
@@ -15435,18 +15516,15 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
                   EXIT.
                 ENDLOOP.
               ENDIF.
-              " prefer a target in the same program (handles duplicate method names)
-              IF lv_int = 0.
+              " A known receiver must never fall through to another class.
+              IF lv_int = 0 AND ls_call-class IS INITIAL AND ls_call-outer IS INITIAL.
                 LOOP AT lt_meth INTO ls_tgt
                   WHERE name = ls_call-name AND program = ls_meth-program.
+                  IF lv_int <> 0.
+                    CLEAR lv_int.
+                    EXIT.
+                  ENDIF.
                   lv_int = sy-tabix.
-                  EXIT.
-                ENDLOOP.
-              ENDIF.
-              IF lv_int = 0.
-                LOOP AT lt_meth INTO ls_tgt WHERE name = ls_call-name.
-                  lv_int = sy-tabix.
-                  EXIT.
                 ENDLOOP.
               ENDIF.
             ENDIF.
@@ -15533,6 +15611,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
                 lv_flow_node = ls_flow_prog-agg_id.
               ENDIF.
             ENDIF.
+            DELETE lt_call_stack WHERE stacklevel >= ls_flow_step-stacklevel.
             IF lv_flow_node IS INITIAL. CONTINUE. ENDIF.
 
             IF ls_flow_step-stacklevel > 1.
@@ -15546,7 +15625,6 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
               ENDIF.
             ENDIF.
 
-            DELETE lt_call_stack WHERE stacklevel >= ls_flow_step-stacklevel.
             APPEND VALUE #( stacklevel = ls_flow_step-stacklevel
                             node_id    = lv_flow_node ) TO lt_call_stack.
           ENDLOOP.

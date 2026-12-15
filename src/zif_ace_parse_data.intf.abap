@@ -68,6 +68,7 @@ INTERFACE zif_ace_parse_data PUBLIC.
   " --- vars ---
   TYPES:
     BEGIN OF ts_vars,
+      factory   TYPE string,
       program   TYPE program,
       include   TYPE program,
       class     TYPE string,

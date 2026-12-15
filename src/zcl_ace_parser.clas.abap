@@ -291,7 +291,7 @@ CLASS ZCL_ACE_PARSER IMPLEMENTATION.
         ELSE '' ).
 
         IF lv_vars_class IS NOT INITIAL.
-          IF lv_interface IS NOT INITIAL OR lv_section IS NOT INITIAL.
+          IF lv_interface IS NOT INITIAL OR lv_section IS NOT INITIAL OR lv_eventtype = 'METHOD'.
             lo_vars->zif_ace_stmt_handler~handle(
               EXPORTING io_scan = lo_scan i_stmt_idx = lv_kw_idx
                 i_program = i_program i_include = i_include

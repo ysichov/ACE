@@ -456,18 +456,15 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
                   EXIT.
                 ENDLOOP.
               ENDIF.
-              " prefer a target in the same program (handles duplicate method names)
-              IF lv_int = 0.
+              " A known receiver must never fall through to another class.
+              IF lv_int = 0 AND ls_call-class IS INITIAL AND ls_call-outer IS INITIAL.
                 LOOP AT lt_meth INTO ls_tgt
                   WHERE name = ls_call-name AND program = ls_meth-program.
+                  IF lv_int <> 0.
+                    CLEAR lv_int.
+                    EXIT.
+                  ENDIF.
                   lv_int = sy-tabix.
-                  EXIT.
-                ENDLOOP.
-              ENDIF.
-              IF lv_int = 0.
-                LOOP AT lt_meth INTO ls_tgt WHERE name = ls_call-name.
-                  lv_int = sy-tabix.
-                  EXIT.
                 ENDLOOP.
               ENDIF.
             ENDIF.
@@ -554,6 +551,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
                 lv_flow_node = ls_flow_prog-agg_id.
               ENDIF.
             ENDIF.
+            DELETE lt_call_stack WHERE stacklevel >= ls_flow_step-stacklevel.
             IF lv_flow_node IS INITIAL. CONTINUE. ENDIF.
 
             IF ls_flow_step-stacklevel > 1.
@@ -567,7 +565,6 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
               ENDIF.
             ENDIF.
 
-            DELETE lt_call_stack WHERE stacklevel >= ls_flow_step-stacklevel.
             APPEND VALUE #( stacklevel = ls_flow_step-stacklevel
                             node_id    = lv_flow_node ) TO lt_call_stack.
           ENDLOOP.

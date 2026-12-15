@@ -14,7 +14,8 @@ protected section.
     DATA mv_in_impl    TYPE abap_bool.
 
     METHODS append_var
-      IMPORTING i_name    TYPE string
+      IMPORTING i_factory TYPE string OPTIONAL
+                i_name    TYPE string
                 i_type    TYPE string
                 i_icon    TYPE salv_de_tree_image
                 i_line    TYPE i
@@ -36,7 +37,7 @@ CLASS ZCL_ACE_PARSE_VARS IMPLEMENTATION.
 
   METHOD zif_ace_stmt_handler~handle.
 
-    data: lv_kw(20).
+    DATA lv_kw TYPE string.
     READ TABLE io_scan->statements INDEX i_stmt_idx INTO DATA(stmt).
     CHECK sy-subrc = 0.
     READ TABLE io_scan->tokens INDEX stmt-from INTO DATA(kw_tok).
@@ -124,7 +125,7 @@ WHEN OTHERS.
 
         " Check for an inline declaration: DATA( varname )
         "IF lv_name+0(1) = '(' OR lv_kw = 'DATA' AND lv_name CS '('.
-        IF lv_kw+0(5) = 'DATA('.
+        IF lv_kw CP 'DATA(*'.
           " Variable name inside the parentheses
           DATA(lv_inline_name) = lv_kw.
 
@@ -141,46 +142,39 @@ WHEN OTHERS.
           ENDIF.
           CHECK lv_inline_name IS NOT INITIAL.
 
-          " Look for the type: NEW ClassName( or CAST ClassName(
-          DATA lv_new_next TYPE abap_bool.
-          DATA lv_cast_next TYPE abap_bool.
-          DATA lv_inline_added TYPE abap_bool.
-          LOOP AT io_scan->tokens FROM stmt-from TO stmt-to INTO DATA(dtok_i).
-            DATA(lv_up_i) = to_upper( dtok_i-str ).
-            IF lv_new_next = abap_true OR lv_cast_next = abap_true.
-              DATA(lv_cls_inline) = dtok_i-str.
-              REPLACE ALL OCCURRENCES OF '(' IN lv_cls_inline WITH ''.
-              IF lv_cls_inline IS NOT INITIAL AND lv_cls_inline <> '#'.
-                append_var( EXPORTING i_name    = conv #( lv_inline_name )
-                                      i_type    = to_upper( lv_cls_inline )
-                                      i_icon    = resolve_icon( i_type = lv_cls_inline i_ref = abap_true )
-                                      i_line    = lv_line
-                                      i_program = i_program
-                                      i_include = i_include
-                            CHANGING  cs_source = cs_source ).
-                lv_inline_added = abap_true.
-              ENDIF.
-              EXIT.
+          " Inspect the outer expression only. A nested NEW belongs to an argument.
+          DATA lv_factory TYPE string.
+          DATA(lv_rhs) = stmt-from + 1.
+          IF lv_kw = 'DATA('.
+            lv_rhs += 1.
+            IF lv_rhs <= stmt-to AND io_scan->tokens[ lv_rhs ]-str = ')'.
+              lv_rhs += 1.
             ENDIF.
-            IF lv_up_i = 'NEW' OR lv_up_i = 'CAST'.
-              IF lv_up_i = 'NEW'.  lv_new_next  = abap_true. ENDIF.
-              IF lv_up_i = 'CAST'. lv_cast_next = abap_true. ENDIF.
-            ENDIF.
-          ENDLOOP.
-          " Plain DATA(lv_x) = expr — type unknown, but still register the variable
-          IF lv_inline_added = abap_false.
-            append_var( EXPORTING i_name    = conv #( lv_inline_name )
-                                  i_type    = ''
-                                  i_icon    = resolve_icon( i_type = '' i_ref = abap_false )
-                                  i_line    = lv_line
-                                  i_program = i_program
-                                  i_include = i_include
-                        CHANGING  cs_source = cs_source ).
           ENDIF.
+          IF lv_rhs < stmt-to AND io_scan->tokens[ lv_rhs ]-str = '='.
+            lv_rhs += 1.
+            DATA(lv_expr) = io_scan->tokens[ lv_rhs ]-str.
+            IF ( lv_expr = 'NEW' OR lv_expr = 'CAST' ) AND lv_rhs < stmt-to.
+              DATA(lv_token) = io_scan->tokens[ lv_rhs + 1 ]-str.
+              FIND REGEX '^([A-Z0-9_/]+)\(' IN lv_token SUBMATCHES lv_type.
+              lv_ref = xsdbool( lv_type IS NOT INITIAL ).
+            ELSE.
+              FIND REGEX '^(([A-Z0-9_/]+=>|ME->)?[A-Z0-9_/]+)\(' IN lv_expr SUBMATCHES lv_factory.
+            ENDIF.
+          ENDIF.
+          append_var( EXPORTING i_factory = lv_factory
+                                i_name    = lv_inline_name
+                                i_type    = lv_type
+                                i_icon    = resolve_icon( i_type = lv_type i_ref = lv_ref )
+                                i_line    = lv_line
+                                i_program = i_program
+                                i_include = i_include
+                      CHANGING  cs_source = cs_source ).
           RETURN.
         ENDIF.
 
         " Plain DATA varname TYPE ...
+        CHECK lv_kw = 'DATA' OR lv_kw = 'CLASS-DATA' OR lv_kw = 'STATICS'.
         LOOP AT io_scan->tokens FROM stmt-from + 2 TO stmt-to INTO dtok.
           IF dtok-str = 'TYPE' OR dtok-str = 'LIKE'.
             lv_after_type = abap_true. CONTINUE.
@@ -216,6 +210,7 @@ WHEN OTHERS.
       TRANSPORTING NO FIELDS.
     IF sy-subrc <> 0.
       INSERT VALUE zif_ace_parse_data=>ts_vars(
+        factory   = i_factory
         program   = i_program
         include   = i_include
         class     = mv_class_name

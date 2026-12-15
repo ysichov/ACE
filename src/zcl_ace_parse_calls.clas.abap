@@ -74,6 +74,12 @@ private section.
     changing
       !CS_SOURCE type ZIF_ACE_PARSE_DATA=>TS_PARSE_DATA .
   " Linear scan: recognises obj->meth( / cls=>meth( / NEW cls( and collects BINDINGS
+  METHODS factory_targets
+    IMPORTING is_source TYPE zif_ace_parse_data=>ts_parse_data
+              i_program TYPE program
+              is_call TYPE zif_ace_parse_data=>ts_calls
+    RETURNING VALUE(rt_calls) TYPE zif_ace_parse_data=>tt_calls.
+
   methods COLLECT_METHOD_CALLS
     importing
       !IO_SCAN type ref to CL_CI_SCAN
@@ -303,6 +309,77 @@ CLASS ZCL_ACE_PARSE_CALLS IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD factory_targets.
+    " Resolve only an inline factory result in the caller's own scope.
+    READ TABLE is_source-t_vars INTO DATA(ls_var)
+      WITH KEY program = i_program class = mv_class_name
+               eventtype = mv_event_type eventname = mv_event_name name = is_call-outer.
+    CHECK sy-subrc = 0 AND ls_var-factory IS NOT INITIAL.
+    DATA(lv_owner) = mv_class_name.
+    DATA(lv_method) = ls_var-factory.
+    IF lv_method CS '=>'.
+      SPLIT ls_var-factory AT '=>' INTO lv_owner lv_method.
+    ELSEIF lv_method CP 'ME->*'.
+      lv_method = substring( val = lv_method off = 4 ).
+    ENDIF.
+    CHECK lv_owner IS NOT INITIAL AND strlen( lv_owner ) <= 30.
+    cl_abap_typedescr=>describe_by_name(
+      EXPORTING p_name = lv_owner RECEIVING p_descr_ref = DATA(lo_desc)
+      EXCEPTIONS OTHERS = 1 ).
+    CHECK sy-subrc = 0 AND lo_desc IS INSTANCE OF cl_abap_classdescr.
+    DATA(lo_class) = CAST cl_abap_classdescr( lo_desc ).
+    READ TABLE lo_class->methods INTO DATA(ls_method) WITH KEY name = lv_method.
+    CHECK sy-subrc = 0.
+    READ TABLE ls_method-parameters INTO DATA(ls_result)
+      WITH KEY parm_kind = cl_abap_objectdescr=>returning.
+    CHECK sy-subrc = 0 AND ls_result-type_kind = cl_abap_typedescr=>typekind_oref.
+    lo_class->get_method_parameter_type(
+      EXPORTING p_method_name = ls_method-name p_parameter_name = ls_result-name
+      RECEIVING p_descr_ref = DATA(lo_param) EXCEPTIONS OTHERS = 1 ).
+    CHECK sy-subrc = 0 AND lo_param IS INSTANCE OF cl_abap_refdescr.
+    DATA(lo_target) = CAST cl_abap_refdescr( lo_param )->get_referenced_type( ).
+    DATA(ls_call) = is_call.
+    IF lo_target IS INSTANCE OF cl_abap_classdescr.
+      ls_call-class = lo_target->get_relative_name( ).
+      APPEND ls_call TO rt_calls.
+      RETURN.
+    ENDIF.
+    CHECK lo_target IS INSTANCE OF cl_abap_intfdescr.
+    IF ls_call-name NS '~'.
+      ls_call-name = |{ lo_target->get_relative_name( ) }~{ is_call-name }|.
+    ENDIF.
+
+    " Keep every direct assignment to RETURNING across CASE / IF branches.
+    DATA ls_key TYPE seoclskey.
+    DATA lt_includes TYPE seop_methods_w_include.
+    ls_key-clsname = lv_owner.
+    CALL FUNCTION 'SEO_CLASS_GET_METHOD_INCLUDES'
+      EXPORTING clskey = ls_key IMPORTING includes = lt_includes
+      EXCEPTIONS OTHERS = 1.
+    CHECK sy-subrc = 0.
+    READ TABLE lt_includes INTO DATA(ls_inc) WITH KEY cpdkey-cpdname = lv_method.
+    CHECK sy-subrc = 0.
+    DATA lt_source TYPE string_table.
+    READ REPORT ls_inc-incname INTO lt_source STATE 'A'.
+    CHECK sy-subrc = 0.
+    DATA lt_tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY.
+    DATA lt_stmts TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
+    SCAN ABAP-SOURCE lt_source TOKENS INTO lt_tokens STATEMENTS INTO lt_stmts.
+    CHECK sy-subrc = 0.
+    LOOP AT lt_stmts INTO DATA(ls_stmt).
+      CHECK ls_stmt-to >= ls_stmt-from + 3.
+      CHECK lt_tokens[ ls_stmt-from ]-str = ls_result-name
+        AND lt_tokens[ ls_stmt-from + 1 ]-str = '='
+        AND lt_tokens[ ls_stmt-from + 2 ]-str = 'NEW'.
+      DATA(lv_token) = lt_tokens[ ls_stmt-from + 3 ]-str.
+      FIND REGEX '^([A-Z0-9_/]+)\($' IN lv_token SUBMATCHES ls_call-class.
+      CHECK sy-subrc = 0 AND strlen( ls_call-class ) <= 30.
+      IF NOT line_exists( rt_calls[ class = ls_call-class ] ).
+        APPEND ls_call TO rt_calls.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
 METHOD collect_method_calls.
     DATA lv_tstr     TYPE string.
     DATA lv_arrow    TYPE string.
@@ -498,7 +575,7 @@ METHOD collect_method_calls.
         " Multi-level access: obj->attr->meth( / cls=>attr->meth(
         lv_rtype = resolve_chain(
           is_source = cs_source i_program = i_program
-          i_evtype  = lv_c-event i_evname = mv_event_name
+          i_evtype  = mv_event_type i_evname = mv_event_name
           i_chain   = lv_left ).
         lv_c-class = lv_rtype.
         lv_c-outer = lv_left.
@@ -506,7 +583,7 @@ METHOD collect_method_calls.
       ELSE.
         lv_rtype = resolve_var_type(
           is_source = cs_source i_program = i_program
-          i_evtype  = lv_c-event i_evname = mv_event_name
+          i_evtype  = mv_event_type i_evname = mv_event_name
           i_varname = lv_left   i_class   = mv_class_name ).
         IF lv_rtype IS NOT INITIAL.
           lv_c-class = lv_rtype.
@@ -652,6 +729,14 @@ METHOD collect_method_calls.
       ENDIF.
 
       lv_c-bindings = lt_bind.
+      IF lv_c-class IS INITIAL AND lv_c-outer IS NOT INITIAL AND lv_arrow = '->'.
+        DATA(lt_targets) = factory_targets( is_source = cs_source i_program = i_program is_call = lv_c ).
+        IF lt_targets IS NOT INITIAL.
+          APPEND LINES OF lt_targets TO ct_calls.
+          lv_ti += 1.
+          CONTINUE.
+        ENDIF.
+      ENDIF.
       APPEND lv_c TO ct_calls.
       lv_ti += 1.
     ENDWHILE.
@@ -985,7 +1070,7 @@ METHOD collect_method_calls.
         IF lv_co_class IS INITIAL.
           lv_co_class = resolve_var_type(
             is_source = cs_source i_program = i_program
-            i_evtype  = 'METHOD' i_evname = mv_event_name i_varname = lv_co_var
+            i_evtype  = mv_event_type i_evname = mv_event_name i_varname = lv_co_var
             i_class   = mv_class_name ).
         ENDIF.
 
@@ -997,7 +1082,7 @@ METHOD collect_method_calls.
             WHEN lv_co_pref = 'ME' OR lv_co_pref = 'SUPER' THEN mv_class_name
             ELSE resolve_var_type(
               is_source = cs_source i_program = i_program
-              i_evtype  = 'METHOD' i_evname = mv_event_name i_varname = lv_co_pref
+              i_evtype  = mv_event_type i_evname = mv_event_name i_varname = lv_co_pref
               i_class   = mv_class_name ) ).
           IF lv_co_owner IS NOT INITIAL.
             LOOP AT cs_source-t_vars INTO DATA(ls_co_attr)
