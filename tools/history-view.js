@@ -17,7 +17,7 @@ function recording(raw) {
   }
   for (const row of input) {
     const s = ace ? {step:row.STEP,level:row.STACKLEVEL,program:row.PROGRAM,include:row.INCLUDE,line:row.LINE,
-      event:row.EVENTNAME,event_type:row.EVENTTYPE,code:row.CODE,changes:changes.get(row.STEP)||[]} : row;
+      call:row.ACTIVATION,event:row.EVENTNAME,event_type:row.EVENTTYPE,code:row.CODE,changes:changes.get(row.STEP)||[]} : row;
     if (!Number.isInteger(s.step) || !Number.isInteger(s.level) || !Number.isInteger(s.line) ||
         typeof s.program!=='string' || !Array.isArray(s.changes) || (steps.length && s.step<=steps[steps.length-1].step))
       throw Error('Invalid stop or step order.');
@@ -30,7 +30,7 @@ function recording(raw) {
     if (prev && prev.level===s.level) stack.pop();
     else prev=null;
     const same=prev && prev.program===s.program && prev.event===s.event && prev.event_type===s.event_type &&
-      (ace ? row.FIRST!=='X' && !prev.last : s.call===prev.call);
+      (ace && !s.call ? row.FIRST!=='X' && !prev.last : s.call===prev.call);
     s.frame=same ? prev.frame : new Map();
     s.last=ace && row.LAST==='X';
     s.parent=stack[stack.length-1]||null;

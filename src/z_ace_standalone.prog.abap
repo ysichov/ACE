@@ -3642,7 +3642,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     APPEND `  }` TO lt_page.
     APPEND `  for (const row of input) {` TO lt_page.
     APPEND `    const s = ace ? {step:row.STEP,level:row.STACKLEVEL,program:row.PROGRAM,include:row.INCLUDE,line:row.LINE,` TO lt_page.
-    APPEND `      event:row.EVENTNAME,event_type:row.EVENTTYPE,code:row.CODE,changes:changes.get(row.STEP)||[]} : row;` TO lt_page.
+    APPEND `      call:row.ACTIVATION,event:row.EVENTNAME,event_type:row.EVENTTYPE,code:row.CODE,changes:changes.get(row.STEP)||[]} : row;` TO lt_page.
     APPEND `    if (!Number.isInteger(s.step) || !Number.isInteger(s.level) || !Number.isInteger(s.line) ||` TO lt_page.
     APPEND `        typeof s.program!=='string' || !Array.isArray(s.changes) || (steps.length && s.step<=steps[steps.length-1].step))` TO lt_page.
     APPEND `      throw Error('Invalid stop or step order.');` TO lt_page.
@@ -3655,7 +3655,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     APPEND `    if (prev && prev.level===s.level) stack.pop();` TO lt_page.
     APPEND `    else prev=null;` TO lt_page.
     APPEND `    const same=prev && prev.program===s.program && prev.event===s.event && prev.event_type===s.event_type &&` TO lt_page.
-    APPEND `      (ace ? row.FIRST!=='X' && !prev.last : s.call===prev.call);` TO lt_page.
+    APPEND `      (ace && !s.call ? row.FIRST!=='X' && !prev.last : s.call===prev.call);` TO lt_page.
     APPEND `    s.frame=same ? prev.frame : new Map();` TO lt_page.
     APPEND `    s.last=ace && row.LAST==='X';` TO lt_page.
     APPEND `    s.parent=stack[stack.length-1]||null;` TO lt_page.
@@ -3824,6 +3824,10 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
         DATA: lt_source TYPE STANDARD TABLE OF text255,
               lv_prog   TYPE progname VALUE 'Z_SMART_DEBUGGER_SCRIPT'.
         READ REPORT lv_prog INTO lt_source.
+        IF sy-subrc <> 0 OR lines( lt_source ) < 2.
+          MESSAGE 'Install the generated Z_SMART_DEBUGGER_SCRIPT for ACE' TYPE 'S' DISPLAY LIKE 'E'.
+          RETURN.
+        ENDIF.
         DELETE lt_source INDEX 2.
         IF sy-subrc = 0.
           CALL FUNCTION 'CLPB_EXPORT'

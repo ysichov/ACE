@@ -388,7 +388,7 @@ to search and sort the flow as data rather than read it as code.
 
 ACE grew out of [Smart Debugger](https://github.com/ysichov/Smart-Debugger), which did the same kind of
 analysis from inside a debugger script. The **Run** button keeps the bridge: it copies the
-`Z_SMART_DEBUGGER_SCRIPT` source to the clipboard and submits the analysed report, so you can paste the
+generated `Z_SMART_DEBUGGER_SCRIPT` source to the clipboard and submits the analysed report, so you can paste the
 script into the debugger's script editor when you do need runtime values.
 
 #### Replay a recorded session
@@ -400,7 +400,7 @@ script into the debugger's script editor when you do need runtime values.
 
 The viewer runs in the SAP GUI HTML control with a modern browser engine. It reads the file locally. Opening a recording does not execute the report. The file can contain sensitive variable values and source lines. Store it accordingly.
 
-**Save ACE** requires the updated `Z_SMART_DEBUGGER_SCRIPT` even if you run the standalone ACE report. The export includes observed values, source lines, and previews of up to 100 rows per recorded flat table. Unrecorded steps and values cannot be recovered. The viewer also reads `sap-gui-run/1` JSON files from `%LOCALAPPDATA%\SAP-GUI-MCP\runs`. These can include table deltas and optional source snapshots.
+**Save ACE** is maintained with the ordinary `Z_SMART_DEBUGGER` in Smart-Debugger. Build the ordinary standalone and refresh the ACE copy together with `bash generate_standalone.sh z_smart_debugger z_smart_debugger_standalone ../ACE/src` from Smart-Debugger. Install the generated ACE copy in SAP. ACE reads it when you press **Run**. The viewer accepts both the current export and earlier ACE JSON recordings. Unrecorded steps and values cannot be recovered. The viewer also reads `sap-gui-run/1` JSON files from `%LOCALAPPDATA%\SAP-GUI-MCP\runs`. These can include table deltas and optional source snapshots.
 
 After editing `tools/history.html` or `tools/history-view.js`, run `node tools/sync-history.js` and `node --test test/history.test.js` to update and verify both ABAP distributions.
 
