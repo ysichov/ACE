@@ -93,6 +93,7 @@ CLASS lcl_appl DEFINITION.
            END OF sign_option_icon_s,
 
            BEGIN OF var_table,
+             observed TYPE i,
              step          TYPE i,
              stack         TYPE i,
              program(40)   TYPE c,
@@ -186,6 +187,7 @@ CLASS lcl_appl DEFINITION.
            END OF t_stack,
 
            BEGIN OF t_step_counter,
+             synthetic TYPE xfeld,
              step       TYPE i,
              stacklevel TYPE tpda_stack_level,
              line       TYPE tpda_sc_line,
@@ -1293,6 +1295,7 @@ CLASS lcl_ace_window DEFINITION INHERITING FROM lcl_popup .
 
     METHODS: constructor IMPORTING i_debugger TYPE REF TO lcl_debugger_script i_additional_name TYPE string OPTIONAL,
       add_toolbar_buttons,
+      save_ace_session,
       hnd_toolbar FOR EVENT function_selected OF cl_gui_toolbar IMPORTING fcode,
       on_stack_double_click FOR EVENT double_click OF cl_salv_events_table IMPORTING row column,
       set_program IMPORTING i_program TYPE program,
@@ -2226,9 +2229,11 @@ CLASS lcl_debugger_script IMPLEMENTATION.
 
                   APPEND INITIAL LINE TO mt_steps ASSIGNING FIELD-SYMBOL(<step>).
                   MOVE-CORRESPONDING ms_stack TO <step>.
+                  <step>-synthetic = abap_true.
                   <step>-line = key-line.
                   <step>-step = m_step.
                   ADD 1 TO m_step.
+                  m_hist_step = m_step.
                 ENDIF.
               ENDIF.
             ENDIF.
@@ -3136,6 +3141,7 @@ CLASS lcl_debugger_script IMPLEMENTATION.
       <state>-step = m_hist_step.
     ENDIF.
     <state>-instance = i_instance.
+    <state>-observed = m_step.
 
     IF ir_up IS SUPPLIED.
       <state>-ref = ir_up.
@@ -3199,10 +3205,16 @@ CLASS lcl_debugger_script IMPLEMENTATION.
         ENDIF.
 
         <state>-cl_leaf = i_cl_leaf.
-        INSERT <state> INTO mt_vars_hist_view INDEX 1.
+        " Keep the observed value even if the debugger reuses its data object.
+        DATA(ls_snapshot) = <state>.
+        CREATE DATA ls_snapshot-ref LIKE <ir_up>.
+        ASSIGN ls_snapshot-ref->* TO FIELD-SYMBOL(<frozen>).
+        <frozen> = <ir_up>.
+        INSERT ls_snapshot INTO mt_vars_hist_view INDEX 1.
 
-        IF  add_hist = abap_true.
-          INSERT <state> INTO mt_vars_hist INDEX 1.
+        IF add_hist = abap_true OR ( ls_snapshot-first = abap_true AND
+             ls_snapshot-leaf <> 'GLOBAL' AND ls_snapshot-leaf <> 'CLASS' ).
+          INSERT ls_snapshot INTO mt_vars_hist INDEX 1.
           READ TABLE mt_selected_var WITH KEY name = <state>-name TRANSPORTING NO FIELDS.
           IF sy-subrc = 0.
             m_is_find = abap_true.
@@ -3585,6 +3597,7 @@ CLASS lcl_ace_window IMPLEMENTATION.
      ( butn_type = 3  )
      ( function = 'STEPS' icon = CONV #( icon_next_step ) quickinfo = 'Steps table' text = 'Steps' )
      ( function = 'HISTORY' icon = CONV #( icon_history ) quickinfo = 'History table' text = 'History' )
+     ( function = 'SAVE_ACE' icon = CONV #( icon_system_save ) quickinfo = 'Save recorded stops, code and values locally' text = 'Save ACE' )
      ( butn_type = 3  )
      ( function = 'ENGINE' icon = CONV #( icon_graduate ) quickinfo = 'Faster version but can skip some changes' text = 'Alpha' )
      ( function = 'DEBUG' icon = CONV #( icon_tools ) quickinfo = 'Debug' text = 'Debug' )
@@ -3878,10 +3891,154 @@ CLASS lcl_ace_window IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD save_ace_session.
+    " Export the recorder, never the live debugger references or its UI.
+    TYPES: BEGIN OF ty_stop,
+             step TYPE i,
+             stacklevel TYPE i,
+             program TYPE string,
+             include TYPE string,
+             eventtype TYPE string,
+             eventname TYPE string,
+             line TYPE i,
+             code TYPE string,
+             time TYPE string,
+             first TYPE xfeld,
+             last TYPE xfeld,
+           END OF ty_stop,
+           BEGIN OF ty_value,
+             step TYPE i,
+             name TYPE string,
+             scope TYPE string,
+             instance TYPE string,
+             value TYPE string,
+             removed TYPE xfeld,
+             preview TYPE string,
+           END OF ty_value,
+           BEGIN OF ty_session,
+             format TYPE string,
+             system TYPE string,
+             client TYPE string,
+             created TYPE string,
+             steps TYPE STANDARD TABLE OF ty_stop WITH EMPTY KEY,
+             changes TYPE STANDARD TABLE OF ty_value WITH EMPTY KEY,
+           END OF ty_session.
+    DATA ls_run TYPE ty_session.
+    DATA: lv_file TYPE string, lv_path TYPE string, lv_full TYPE string, lv_action TYPE i.
+    IF mo_debugger->mt_steps IS INITIAL.
+      MESSAGE 'No recorded steps yet' TYPE 'S' DISPLAY LIKE 'I'.
+      RETURN.
+    ENDIF.
+    cl_gui_frontend_services=>file_save_dialog(
+      EXPORTING window_title = 'Save ACE history (contains code and recorded values)'
+                default_extension = 'json' default_file_name = |ACE-{ sy-datum }-{ sy-uzeit }.json|
+                file_filter = 'ACE recording (*.json)|*.json|'
+      CHANGING filename = lv_file path = lv_path fullpath = lv_full user_action = lv_action
+      EXCEPTIONS OTHERS = 1 ).
+    IF sy-subrc <> 0.
+      MESSAGE 'Cannot open Save dialog' TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ENDIF.
+    CHECK lv_action = cl_gui_frontend_services=>action_ok AND lv_full IS NOT INITIAL.
+    ls_run-format = 'ace-session/1'.
+    ls_run-system = sy-sysid.
+    ls_run-client = sy-mandt.
+    ls_run-created = |{ sy-datum DATE = ISO } { sy-uzeit TIME = ISO }|.
+    DATA lt_source TYPE string_table.
+    DATA lv_include TYPE program.
+    LOOP AT mo_debugger->mt_steps INTO DATA(ls_step).
+      " ELSE/ENDIF display markers are not actual debugger stops.
+      CHECK ls_step-synthetic IS INITIAL.
+      APPEND INITIAL LINE TO ls_run-steps ASSIGNING FIELD-SYMBOL(<stop>).
+      MOVE-CORRESPONDING ls_step TO <stop>.
+      IF ls_step-include <> lv_include.
+        lv_include = ls_step-include.
+        CLEAR lt_source.
+        IF lv_include IS NOT INITIAL.
+          READ REPORT lv_include INTO lt_source.
+        ENDIF.
+      ENDIF.
+      IF ls_step-line > 0.
+        READ TABLE lt_source INDEX ls_step-line INTO <stop>-code.
+      ENDIF.
+    ENDLOOP.
+    " The history is newest first. OBSERVED is the stop before execution,
+    " STEP in the original recorder denotes the statement that wrote the value.
+    DATA(lv_pos) = lines( mo_debugger->mt_vars_hist ).
+    WHILE lv_pos > 0.
+      READ TABLE mo_debugger->mt_vars_hist INDEX lv_pos ASSIGNING FIELD-SYMBOL(<entry>).
+      SUBTRACT 1 FROM lv_pos.
+      CHECK <entry>-observed > 0 AND <entry>-name IS NOT INITIAL.
+      APPEND INITIAL LINE TO ls_run-changes ASSIGNING FIELD-SYMBOL(<change>).
+      <change>-step = <entry>-observed.
+      <change>-name = <entry>-name.
+      <change>-scope = <entry>-leaf.
+      <change>-instance = <entry>-instance.
+      <change>-removed = <entry>-del.
+      IF <entry>-ref IS NOT BOUND.
+        <change>-value = <entry>-instance.
+        CONTINUE.
+      ENDIF.
+      ASSIGN <entry>-ref->* TO FIELD-SYMBOL(<value>).
+      TRY.
+          DATA(lo_type) = cl_abap_typedescr=>describe_by_data( <value> ).
+          CASE lo_type->kind.
+            WHEN cl_abap_typedescr=>kind_elem.
+              <change>-value = |{ <value> }|.
+            WHEN cl_abap_typedescr=>kind_table.
+              FIELD-SYMBOLS <tab> TYPE ANY TABLE.
+              ASSIGN <entry>-ref->* TO <tab>.
+              <change>-value = |{ lines( <tab> ) } rows|.
+              DATA(lo_table) = CAST cl_abap_tabledescr( lo_type ).
+              DATA(lo_row) = lo_table->get_table_line_type( ).
+              IF lo_row->kind = cl_abap_typedescr=>kind_elem OR lo_row->type_kind = cl_abap_typedescr=>typekind_struct1.
+                DATA lr_preview TYPE REF TO data.
+                CREATE DATA lr_preview LIKE <tab>.
+                FIELD-SYMBOLS <preview> TYPE ANY TABLE.
+                ASSIGN lr_preview->* TO <preview>.
+                LOOP AT <tab> ASSIGNING FIELD-SYMBOL(<row>).
+                  INSERT <row> INTO TABLE <preview>.
+                  IF lines( <preview> ) >= 100. EXIT. ENDIF.
+                ENDLOOP.
+                DATA(lo_preview) = cl_sxml_string_writer=>create( type = if_sxml=>co_xt_json ).
+                CALL TRANSFORMATION id SOURCE rows = <preview> RESULT XML lo_preview.
+                <change>-preview = cl_abap_codepage=>convert_from( source = lo_preview->get_output( ) ).
+                IF lines( <tab> ) > 100. <change>-value = <change>-value && ' (first 100 shown)'. ENDIF.
+              ENDIF.
+            WHEN cl_abap_typedescr=>kind_struct.
+              <change>-value = '[structure]'.
+            WHEN OTHERS.
+              <change>-value = '[reference]'.
+          ENDCASE.
+        CATCH cx_root.
+          <change>-value = '[unavailable]'.
+      ENDTRY.
+    ENDWHILE.
+    DATA(lo_writer) = cl_sxml_string_writer=>create( type = if_sxml=>co_xt_json ).
+    CALL TRANSFORMATION id SOURCE session = ls_run RESULT XML lo_writer.
+    DATA(lv_bytes) = lo_writer->get_output( ).
+    DATA lt_bin TYPE solix_tab.
+    CALL FUNCTION 'SCMS_XSTRING_TO_BINARY'
+      EXPORTING buffer = lv_bytes
+      TABLES binary_tab = lt_bin.
+    cl_gui_frontend_services=>gui_download(
+      EXPORTING filename = lv_full filetype = 'BIN' bin_filesize = xstrlen( lv_bytes )
+      CHANGING data_tab = lt_bin EXCEPTIONS OTHERS = 1 ).
+    IF sy-subrc <> 0.
+      MESSAGE 'Could not save recording' TYPE 'S' DISPLAY LIKE 'E'.
+    ELSE.
+      MESSAGE |Saved { lines( ls_run-steps ) } steps to { lv_full }| TYPE 'S'.
+    ENDIF.
+  ENDMETHOD.
+
   METHOD hnd_toolbar.
 
     CONSTANTS: c_mask TYPE x VALUE '01'.
     FIELD-SYMBOLS: <any> TYPE any.
+    IF fcode = 'SAVE_ACE'.
+      save_ace_session( ).
+      RETURN.
+    ENDIF.
     m_debug_button = fcode.
     READ TABLE mt_stack INDEX 1 INTO DATA(stack).
     CASE fcode.
@@ -6572,6 +6729,7 @@ CLASS lcl_rtti_tree IMPLEMENTATION.
         CLEAR: hist-ref, hist-first.
         hist-del = abap_true.
         hist-step = mo_debugger->m_hist_step - 1.
+        hist-observed = mo_debugger->m_hist_step.
         INSERT hist INTO mo_debugger->mt_vars_hist INDEX 1.
       ENDIF.
     ENDLOOP.

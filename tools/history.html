@@ -1,0 +1,49 @@
+<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge">
+<style>
+*{box-sizing:border-box}body{margin:0;color:#183654;background:#eff4f8;font:14px Segoe UI,Arial}
+header,nav{display:flex;gap:12px;align-items:center;padding:10px 14px;background:#fff;border-bottom:1px solid #d4dfe9}
+button,label.open,input{font:inherit;color:inherit}button,label.open{background:white;cursor:pointer;border:1px solid #a6bed2;border-radius:4px;padding:5px 9px}
+button:hover{background:#e2effb}button.active,label.open{background:#145488;color:white}button:disabled{opacity:.4}
+input[type=search]{padding:5px;border:1px solid #a6bed2;flex:1;min-width:65px}
+small,#caption{color:#516b84}#slider{flex:1}#position{min-width:70px}
+main{display:grid;grid-template-columns:34% minmax(0,1fr);height:calc(100vh - 104px);gap:8px;padding:8px}
+section,aside{display:flex;flex-direction:column;min-width:0;min-height:0;background:white;padding:10px}
+h3{font-size:14px;margin:6px 0}#timeline,#stack,#detail,.values,pre{overflow:auto}
+#timeline{position:relative;flex:1}#stack{max-height:30%}#detail{max-height:32%}
+aside button,#detail button{display:block;width:100%;text-align:left;border:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+pre{margin:6px 0;background:#eef5ff;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px}
+.values{flex:1}table{width:100%;border-collapse:collapse;text-align:left;font:13px Consolas,monospace}
+td,th{padding:6px;border-bottom:1px solid #dce5ed;overflow-wrap:anywhere}th{position:sticky;top:0;background:#edf4fc}
+.changed{background:#e3f6e9}tbody tr{cursor:pointer}tbody tr:hover{background:#fff0cd}#message{padding:14px}
+[hidden]{display:none!important}
+</style></head><body>
+<header><strong>ACE / History</strong><label class="open">Open session<input hidden id="file" type="file" accept=".json"></label><span id="caption"></span></header>
+<div id="message">Open a Smart Debugger Save ACE file or a SAP-GUI-MCP run (.json). The recording stays on this computer.</div>
+<div id="viewer" hidden>
+<nav><button id="prev" title="Previous step">&#9664;</button><input id="slider" type="range" min="0" value="0"><button id="next" title="Next step">&#9654;</button>
+<strong id="position"></strong><small>Values at stop, before execution</small></nav>
+<main><aside><h3>Call stack</h3><div id="stack"></div><h3>Recorded steps</h3><div id="timeline"></div></aside>
+<section><strong id="location"></strong><pre id="code"></pre>
+<nav><input id="filter" type="search" placeholder="Find variable or field"><label><input id="changed" type="checkbox"> Changes only</label></nav>
+<div class="values"><table><thead><tr><th>Scope</th><th>Variable</th><th>Previous</th><th>Value</th></tr></thead><tbody id="vars"></tbody></table>
+<p id="empty">No matching values recorded at this stop.</p></div><small>Click a variable to see its history within this call.</small><div id="detail"></div></section></main>
+</div>
+<script>
+/* HISTORY_JS */
+const input=document.getElementById('file'),message=document.getElementById('message'),viewer=document.getElementById('viewer');
+input.onchange=function(){
+  const file=input.files[0];if(!file)return;
+  input.value='';viewer.hidden=true;message.hidden=false;message.textContent='Reading recording...';
+  const reader=new FileReader();
+  reader.onerror=()=>{message.textContent='Could not read this file.';};
+  reader.onload=()=>{
+    try{
+      document.getElementById('filter').value='';
+      document.getElementById('changed').checked=false;
+      viewer.hidden=false;message.hidden=true;
+      showRecording(JSON.parse(reader.result.replace(/^\uFEFF/,'')));
+    }catch(e){viewer.hidden=true;message.hidden=false;message.textContent='Cannot open recording. '+e.message;}
+  };
+  reader.readAsText(file,'UTF-8');
+};
+</script></body></html>

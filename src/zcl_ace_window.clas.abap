@@ -83,6 +83,9 @@ public section.
   data MO_TB_SPLITTER type ref to CL_GUI_SPLITTER_CONTAINER .
   data MO_SPLITTER_CODE type ref to CL_GUI_SPLITTER_CONTAINER .
   data MO_TOOLBAR_CONTAINER type ref to CL_GUI_CONTAINER .
+  data mo_history_popup type ref to zcl_ace_popup.
+  data mo_history_html type ref to cl_gui_html_viewer.
+  methods open_history.
   data MO_LOCALS_CONTAINER type ref to CL_GUI_CONTAINER .
   data MO_CODE_CONTAINER type ref to CL_GUI_CONTAINER .
   data MO_EDITOR_CONTAINER type ref to CL_GUI_CONTAINER .
@@ -256,6 +259,7 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
             event  LIKE LINE OF events.
       button  = VALUE #(
        ( function = 'RUN' icon = CONV #( icon_execute_object ) quickinfo = 'Run report' )
+       ( function = 'ACE_HISTORY' icon = CONV #( icon_history ) quickinfo = 'Replay a saved Smart Debugger session' text = 'History' )
 
        ( COND #( WHEN ZCL_ACE=>I_MERMAID_ACTIVE = abap_true
         THEN VALUE #( function = 'CMAP' icon = CONV #( icon_structure ) quickinfo = 'Classes, methods and execution flow' text = 'Map' ) ) )
@@ -810,9 +814,239 @@ CLASS ZCL_ACE_WINDOW IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
+  METHOD open_history.
+    " Reuse the recording and the selected position while the viewer is open.
+    IF mo_history_popup IS BOUND AND mo_history_popup->mo_box IS BOUND.
+      mo_history_popup->mo_box->set_focus( mo_history_popup->mo_box ).
+      RETURN.
+    ENDIF.
+    DATA lt_page TYPE string_table.
+    " BEGIN ACE HISTORY HTML
+    APPEND `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge">` TO lt_page.
+    APPEND `<style>` TO lt_page.
+    APPEND `*{box-sizing:border-box}body{margin:0;color:#183654;background:#eff4f8;font:14px Segoe UI,Arial}` TO lt_page.
+    APPEND `header,nav{display:flex;gap:12px;align-items:center;padding:10px 14px;background:#fff;border-bottom:1px solid #d4dfe9}` TO lt_page.
+    APPEND `button,label.open,input{font:inherit;color:inherit}button,label.open{background:white;cursor:pointer;border:1px solid #a6bed2;border-radius:4px;padding:5px 9px}` TO lt_page.
+    APPEND `button:hover{background:#e2effb}button.active,label.open{background:#145488;color:white}button:disabled{opacity:.4}` TO lt_page.
+    APPEND `input[type=search]{padding:5px;border:1px solid #a6bed2;flex:1;min-width:65px}` TO lt_page.
+    APPEND `small,#caption{color:#516b84}#slider{flex:1}#position{min-width:70px}` TO lt_page.
+    APPEND `main{display:grid;grid-template-columns:34% minmax(0,1fr);height:calc(100vh - 104px);gap:8px;padding:8px}` TO lt_page.
+    APPEND `section,aside{display:flex;flex-direction:column;min-width:0;min-height:0;background:white;padding:10px}` TO lt_page.
+    APPEND `h3{font-size:14px;margin:6px 0}#timeline,#stack,#detail,.values,pre{overflow:auto}` TO lt_page.
+    APPEND `#timeline{position:relative;flex:1}#stack{max-height:30%}#detail{max-height:32%}` TO lt_page.
+    APPEND `aside button,#detail button{display:block;width:100%;text-align:left;border:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}` TO lt_page.
+    APPEND `pre{margin:6px 0;background:#eef5ff;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px}` TO lt_page.
+    APPEND `.values{flex:1}table{width:100%;border-collapse:collapse;text-align:left;font:13px Consolas,monospace}` TO lt_page.
+    APPEND `td,th{padding:6px;border-bottom:1px solid #dce5ed;overflow-wrap:anywhere}th{position:sticky;top:0;background:#edf4fc}` TO lt_page.
+    APPEND `.changed{background:#e3f6e9}tbody tr{cursor:pointer}tbody tr:hover{background:#fff0cd}#message{padding:14px}` TO lt_page.
+    APPEND `[hidden]{display:none!important}` TO lt_page.
+    APPEND `</style></head><body>` TO lt_page.
+    APPEND `<header><strong>ACE / History</strong><label class="open">Open session<input hidden id="file" type="file" accept=".json"></label><span id="caption"></span></header>` TO lt_page.
+    APPEND `<div id="message">Open a Smart Debugger Save ACE file or a SAP-GUI-MCP run (.json). The recording stays on this computer.</div>` TO lt_page.
+    APPEND `<div id="viewer" hidden>` TO lt_page.
+    APPEND `<nav><button id="prev" title="Previous step">&#9664;</button><input id="slider" type="range" min="0" value="0"><button id="next" title="Next step">&#9654;</button>` TO lt_page.
+    APPEND `<strong id="position"></strong><small>Values at stop, before execution</small></nav>` TO lt_page.
+    APPEND `<main><aside><h3>Call stack</h3><div id="stack"></div><h3>Recorded steps</h3><div id="timeline"></div></aside>` TO lt_page.
+    APPEND `<section><strong id="location"></strong><pre id="code"></pre>` TO lt_page.
+    APPEND `<nav><input id="filter" type="search" placeholder="Find variable or field"><label><input id="changed" type="checkbox"> Changes only</label></nav>` TO lt_page.
+    APPEND `<div class="values"><table><thead><tr><th>Scope</th><th>Variable</th><th>Previous</th><th>Value</th></tr></thead><tbody id="vars"></tbody></table>` TO lt_page.
+    APPEND `<p id="empty">No matching values recorded at this stop.</p></div><small>Click a variable to see its history within this call.</small><div id="detail"></div></section></main>` TO lt_page.
+    APPEND `</div>` TO lt_page.
+    APPEND `<script>` TO lt_page.
+    APPEND `// Smart Debugger's recorded stops, replayed without a live TPDA session.` TO lt_page.
+    APPEND `function recording(raw) {` TO lt_page.
+    APPEND `  const ace = raw && raw.SESSION;` TO lt_page.
+    APPEND `  if (!raw || !(ace ? ace.FORMAT === 'ace-session/1' : raw.format === 'sap-gui-run/1'))` TO lt_page.
+    APPEND `    throw Error('Choose an ACE session or SAP-GUI-MCP run JSON file.');` TO lt_page.
+    APPEND `  const input = ace ? ace.STEPS : raw.steps;` TO lt_page.
+    APPEND `  if (!Array.isArray(input) || !input.length) throw Error('No recorded stops.');` TO lt_page.
+    APPEND `  const changes = new Map(), globals = new Map(), stack = [], steps = [];` TO lt_page.
+    APPEND `  if (ace) for (const item of ace.CHANGES || []) {` TO lt_page.
+    APPEND `    if (!changes.has(item.STEP)) changes.set(item.STEP, []);` TO lt_page.
+    APPEND `    changes.get(item.STEP).push({name:item.NAME, scope:item.SCOPE, instance:item.INSTANCE,` TO lt_page.
+    APPEND `      value:item.VALUE, preview:item.PREVIEW, removed:item.REMOVED === 'X'});` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  function scope(program) {` TO lt_page.
+    APPEND `    if (!globals.has(program)) globals.set(program,new Map());` TO lt_page.
+    APPEND `    return globals.get(program);` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  for (const row of input) {` TO lt_page.
+    APPEND `    const s = ace ? {step:row.STEP,level:row.STACKLEVEL,program:row.PROGRAM,include:row.INCLUDE,line:row.LINE,` TO lt_page.
+    APPEND `      event:row.EVENTNAME,event_type:row.EVENTTYPE,code:row.CODE,changes:changes.get(row.STEP)||[]} : row;` TO lt_page.
+    APPEND `    if (!Number.isInteger(s.step) || !Number.isInteger(s.level) || !Number.isInteger(s.line) ||` TO lt_page.
+    APPEND `        typeof s.program!=='string' || !Array.isArray(s.changes) || (steps.length && s.step<=steps[steps.length-1].step))` TO lt_page.
+    APPEND `      throw Error('Invalid stop or step order.');` TO lt_page.
+    APPEND `    const i=steps.length;` TO lt_page.
+    APPEND `    const source=raw.sources && raw.sources[s.include];` TO lt_page.
+    APPEND `    if (Array.isArray(source)) s.code=source[s.line-1];` TO lt_page.
+    APPEND `    s.title=s.program.split('=')[0]+' / '+(s.event||s.event_type||'')+'  L'+s.line;` TO lt_page.
+    APPEND `    while (stack.length && stack[stack.length-1].level>s.level) stack.pop();` TO lt_page.
+    APPEND `    let prev=stack[stack.length-1];` TO lt_page.
+    APPEND `    if (prev && prev.level===s.level) stack.pop();` TO lt_page.
+    APPEND `    else prev=null;` TO lt_page.
+    APPEND `    const same=prev && prev.program===s.program && prev.event===s.event && prev.event_type===s.event_type &&` TO lt_page.
+    APPEND `      (ace ? row.FIRST!=='X' && !prev.last : s.call===prev.call);` TO lt_page.
+    APPEND `    s.frame=same ? prev.frame : new Map();` TO lt_page.
+    APPEND `    s.last=ace && row.LAST==='X';` TO lt_page.
+    APPEND `    s.parent=stack[stack.length-1]||null;` TO lt_page.
+    APPEND `    s.index=i;` TO lt_page.
+    APPEND `    stack.push(s);` TO lt_page.
+    APPEND `    for (const c of s.changes) {` TO lt_page.
+    APPEND `      if (!c || typeof c.name!=='string') throw Error('Invalid recorded variable.');` TO lt_page.
+    APPEND `      const bag=['GLOBAL','CLASS'].includes(c.scope)?scope(s.program):s.frame;` TO lt_page.
+    APPEND `      const key=JSON.stringify([c.scope||'',c.name,c.instance||'']);` TO lt_page.
+    APPEND `      if(!bag.has(key))bag.set(key,[]);` TO lt_page.
+    APPEND `      const list=bag.get(key);` TO lt_page.
+    APPEND `      const old=list[list.length-1];` TO lt_page.
+    APPEND `      const point={index:i,name:c.name,scope:c.scope||'',instance:c.instance||'',removed:c.removed,` TO lt_page.
+    APPEND `        value:c.value,old:c.old!==undefined?c.old:old&&!old.removed?old.value:undefined,` TO lt_page.
+    APPEND `        by:c.by_line?c.by_include+':'+c.by_line:same?prev.include+':'+prev.line:''};` TO lt_page.
+    APPEND `      if(ace && c.preview){` TO lt_page.
+    APPEND `        point.rows=JSON.parse(c.preview).ROWS;` TO lt_page.
+    APPEND `        if(!Array.isArray(point.rows))throw Error('Invalid table preview.');` TO lt_page.
+    APPEND `      }` TO lt_page.
+    APPEND `      if(Array.isArray(c.rows)){` TO lt_page.
+    APPEND `        const rows=old&&old.rows||[];` TO lt_page.
+    APPEND `        const start=c.from-1;` TO lt_page.
+    APPEND `        if(!Number.isInteger(start)||!Number.isInteger(c.deleted)||start<0||c.deleted<0||start+c.deleted>rows.length)` TO lt_page.
+    APPEND `          throw Error('Missing table snapshot for '+c.name);` TO lt_page.
+    APPEND `        point.rows=rows.slice(0,start).concat(c.rows,rows.slice(start+c.deleted));` TO lt_page.
+    APPEND `        if(point.rows.length!==c.count)throw Error('Incomplete table history for '+c.name);` TO lt_page.
+    APPEND `        point.value=point.rows.length+' rows';` TO lt_page.
+    APPEND `      }` TO lt_page.
+    APPEND `      list.push(point);` TO lt_page.
+    APPEND `    }` TO lt_page.
+    APPEND `    steps.push(s);` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  function at(i){` TO lt_page.
+    APPEND `    const step=steps[i], frames=[],values=[];` TO lt_page.
+    APPEND `    for(let f=step;f;f=f.parent)frames.unshift(f);` TO lt_page.
+    APPEND `    for(const bag of [step.frame,scope(step.program)])for(const list of bag.values()){` TO lt_page.
+    APPEND `      let lo=0,hi=list.length;` TO lt_page.
+    APPEND `      while(lo<hi){const mid=(lo+hi)>>1;if(list[mid].index<=i)lo=mid+1;else hi=mid;}` TO lt_page.
+    APPEND `      if(lo&&!list[lo-1].removed)values.push({point:list[lo-1],history:list});` TO lt_page.
+    APPEND `    }` TO lt_page.
+    APPEND `    return {step,frames,values};` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  return {steps,at,caption:ace?[ace.SYSTEM,ace.CLIENT,ace.CREATED].join(' '):` TO lt_page.
+    APPEND `    [raw.system,raw.client,raw.created,raw.complete===false?'Incomplete':'',raw.values_truncated?'Values truncated':''].join(' ')};` TO lt_page.
+    APPEND `}` TO lt_page.
+    APPEND `` TO lt_page.
+    APPEND `function showRecording(raw){` TO lt_page.
+    APPEND `  const run=recording(raw),steps=run.steps;` TO lt_page.
+    APPEND `  const el=id=>document.getElementById(id);` TO lt_page.
+    APPEND `  function put(parent,tag,text,cls){` TO lt_page.
+    APPEND `    const node=document.createElement(tag);node.textContent=text;` TO lt_page.
+    APPEND `    if(cls)node.className=cls;` TO lt_page.
+    APPEND `    parent.appendChild(node);return node;` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  function jump(parent,label,index,cls){` TO lt_page.
+    APPEND `    const b=put(parent,'button',label,cls);b.onclick=()=>go(index);return b;` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  const slider=el('slider'), filter=el('filter'), detail=el('detail');` TO lt_page.
+    APPEND `  slider.max=steps.length-1;` TO lt_page.
+    APPEND `  let current=0,picked='';` TO lt_page.
+    APPEND `  el('caption').textContent=run.caption;` TO lt_page.
+    APPEND `  function inspect(entry){` TO lt_page.
+    APPEND `    detail.textContent='';` TO lt_page.
+    APPEND `    put(detail,'h3',entry.point.name+' / recorded changes');` TO lt_page.
+    APPEND `    entry.history.forEach(p=>{` TO lt_page.
+    APPEND `      const b=jump(detail,'#'+steps[p.index].step+'   '+(p.old===undefined?'':p.old+' → ')+(p.removed?'removed':p.value),p.index,p.index===entry.point.index?'active':'');` TO lt_page.
+    APPEND `      b.title=p.by?'Changed at '+p.by:'First observation';` TO lt_page.
+    APPEND `    });` TO lt_page.
+    APPEND `    if(entry.point.rows)put(detail,'pre',JSON.stringify(entry.point.rows,null,2));` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  function go(index){` TO lt_page.
+    APPEND `    current=Math.max(0,Math.min(index,steps.length-1));` TO lt_page.
+    APPEND `    const {step,frames,values}=run.at(current);` TO lt_page.
+    APPEND `    slider.value=current;` TO lt_page.
+    APPEND `    el('prev').disabled=current===0;el('next').disabled=current===steps.length-1;` TO lt_page.
+    APPEND `    el('position').textContent=(current+1)+' / '+steps.length;` TO lt_page.
+    APPEND `    el('location').textContent=step.include+' : '+step.line;` TO lt_page.
+    APPEND `    el('code').textContent=step.code||'Source line not recorded';` TO lt_page.
+    APPEND `    const stack=el('stack'), timeline=el('timeline'), vars=el('vars');` TO lt_page.
+    APPEND `    stack.textContent='';timeline.textContent='';vars.textContent='';detail.textContent='';` TO lt_page.
+    APPEND `    frames.forEach(f=>jump(stack,f.title,f.index,f===step?'active':''));` TO lt_page.
+    APPEND `    for(let i=Math.max(0,current-15);i<=Math.min(current+15,steps.length-1);i++){` TO lt_page.
+    APPEND `      const s=steps[i],b=jump(timeline,'#'+s.step+'  '+s.title,i,current===i?'active':'');` TO lt_page.
+    APPEND `      b.title=s.code||s.include;` TO lt_page.
+    APPEND `      if(i===current)timeline.scrollTop=b.offsetTop-timeline.clientHeight/2;` TO lt_page.
+    APPEND `    }` TO lt_page.
+    APPEND `    const q=filter.value.toUpperCase();` TO lt_page.
+    APPEND `    values.sort((a,b)=>Number(b.point.index===current)-Number(a.point.index===current)||a.point.name.localeCompare(b.point.name));` TO lt_page.
+    APPEND `    let visible=0;` TO lt_page.
+    APPEND `    for(const entry of values){` TO lt_page.
+    APPEND `      const p=entry.point;` TO lt_page.
+    APPEND `      if(!p.name.toUpperCase().includes(q)||el('changed').checked&&p.index!==current)continue;` TO lt_page.
+    APPEND `      const tr=put(vars,'tr','',p.index===current?'changed':'');` TO lt_page.
+    APPEND `      put(tr,'td',p.scope);put(tr,'td',p.name+(p.instance?' ['+p.instance+']':''));` TO lt_page.
+    APPEND `      put(tr,'td',p.index===current&&p.old!==undefined?p.old:'');put(tr,'td',p.value);` TO lt_page.
+    APPEND `      tr.onclick=()=>{picked=entry.history;inspect(entry);};` TO lt_page.
+    APPEND `      if(picked===entry.history)inspect(entry);` TO lt_page.
+    APPEND `      visible++;` TO lt_page.
+    APPEND `    }` TO lt_page.
+    APPEND `    el('empty').hidden=visible>0;` TO lt_page.
+    APPEND `  }` TO lt_page.
+    APPEND `  el('prev').onclick=()=>go(current-1);el('next').onclick=()=>go(current+1);` TO lt_page.
+    APPEND `  slider.oninput=()=>go(Number(slider.value));` TO lt_page.
+    APPEND `  filter.oninput=el('changed').onchange=()=>go(current);` TO lt_page.
+    APPEND `  go(0);` TO lt_page.
+    APPEND `}` TO lt_page.
+    APPEND `` TO lt_page.
+    APPEND `const input=document.getElementById('file'),message=document.getElementById('message'),viewer=document.getElementById('viewer');` TO lt_page.
+    APPEND `input.onchange=function(){` TO lt_page.
+    APPEND `  const file=input.files[0];if(!file)return;` TO lt_page.
+    APPEND `  input.value='';viewer.hidden=true;message.hidden=false;message.textContent='Reading recording...';` TO lt_page.
+    APPEND `  const reader=new FileReader();` TO lt_page.
+    APPEND `  reader.onerror=()=>{message.textContent='Could not read this file.';};` TO lt_page.
+    APPEND `  reader.onload=()=>{` TO lt_page.
+    APPEND `    try{` TO lt_page.
+    APPEND `      document.getElementById('filter').value='';` TO lt_page.
+    APPEND `      document.getElementById('changed').checked=false;` TO lt_page.
+    APPEND `      viewer.hidden=false;message.hidden=true;` TO lt_page.
+    APPEND `      showRecording(JSON.parse(reader.result.replace(/^\uFEFF/,'')));` TO lt_page.
+    APPEND `    }catch(e){viewer.hidden=true;message.hidden=false;message.textContent='Cannot open recording. '+e.message;}` TO lt_page.
+    APPEND `  };` TO lt_page.
+    APPEND `  reader.readAsText(file,'UTF-8');` TO lt_page.
+    APPEND `};` TO lt_page.
+    APPEND `</script></body></html>` TO lt_page.
+    " END ACE HISTORY HTML
+    DATA(lv_page) = concat_lines_of( table = lt_page sep = cl_abap_char_utilities=>newline ).
+    DATA(lv_bytes) = cl_abap_codepage=>convert_to( source = lv_page ).
+    DATA lt_bin TYPE solix_tab.
+    CALL FUNCTION 'SCMS_XSTRING_TO_BINARY'
+      EXPORTING buffer = lv_bytes
+      TABLES binary_tab = lt_bin.
+    mo_history_popup = NEW zcl_ace_popup( ).
+    mo_history_popup->mo_box = mo_history_popup->create( i_name = 'ACE - History' i_width = 1100 i_hight = 650 ).
+    DATA(lo_box) = mo_history_popup->mo_box.
+    CHECK lo_box IS BOUND.
+    SET HANDLER mo_history_popup->on_box_close FOR lo_box.
+    APPEND VALUE #( parent = mo_box child = lo_box ) TO zcl_ace=>mt_popups.
+    CREATE OBJECT mo_history_html EXPORTING parent = lo_box EXCEPTIONS OTHERS = 1.
+    DATA lv_url TYPE w3url.
+    IF sy-subrc = 0.
+      mo_history_html->load_data( EXPORTING size = xstrlen( lv_bytes )
+        IMPORTING assigned_url = lv_url CHANGING data_table = lt_bin EXCEPTIONS OTHERS = 1 ).
+    ENDIF.
+    IF lv_url IS INITIAL.
+      lo_box->free( ).
+      DELETE zcl_ace=>mt_popups WHERE child = lo_box.
+      CLEAR: mo_history_popup, mo_history_html.
+      MESSAGE 'Cannot open the history viewer' TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ENDIF.
+    mo_history_html->show_url( url = lv_url ).
+    lo_box->set_focus( lo_box ).
+  ENDMETHOD.
+
   METHOD hnd_toolbar.
     CONSTANTS: c_mask TYPE x VALUE '01'.
     FIELD-SYMBOLS: <any> TYPE any.
+    IF fcode = 'ACE_HISTORY'.
+      open_history( ).
+      RETURN.
+    ENDIF.
     m_debug_button = fcode.
     READ TABLE mt_stack INDEX 1 INTO DATA(stack).
     CASE fcode.

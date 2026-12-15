@@ -239,6 +239,7 @@ Navigation keeps a history, so you can walk into a chain of calls and come back.
 | Button | What it does |
 |---|---|
 | **Run** | Copies the Smart Debugger script to the clipboard and submits the analysed report — see [Smart Debugger handoff](#smart-debugger-handoff) |
+| **History** | Opens a saved Smart Debugger session or SAP-GUI-MCP run for local replay |
 | **Flow** | Mermaid diagram of the traced execution flow *(needs abapMermaid)* |
 | **Map** | Static call map — the whole picture of classes/programs and their calls *(needs abapMermaid)* |
 | **Code Flow** | Builds the linear code flow sequence of the current unit — see [Code Flow](#code-flow) |
@@ -389,6 +390,19 @@ ACE grew out of [Smart Debugger](https://github.com/ysichov/Smart-Debugger), whi
 analysis from inside a debugger script. The **Run** button keeps the bridge: it copies the
 `Z_SMART_DEBUGGER_SCRIPT` source to the clipboard and submits the analysed report, so you can paste the
 script into the debugger's script editor when you do need runtime values.
+
+#### Replay a recorded session
+
+1. Set breakpoints at the start and end of the calculation. Use **Run** and start the copied script at the first stop.
+2. Record the steps in Smart Debugger. At the final stop, before leaving the debugger, choose **Save ACE** and save the JSON file. A step represents the state before that line executes. Stop one line after the assignment whose result you want to inspect.
+3. In ACE, choose **History → Open session**. Use the slider or arrows to move between stops. Selecting a stack frame returns to its most recent recorded stop.
+4. Search by variable name or component, or enable **Changes only**. Click a variable to see its observations within that call. Click an observation to jump to its step.
+
+The viewer runs in the SAP GUI HTML control with a modern browser engine. It reads the file locally. Opening a recording does not execute the report. The file can contain sensitive variable values and source lines. Store it accordingly.
+
+**Save ACE** requires the updated `Z_SMART_DEBUGGER_SCRIPT` even if you run the standalone ACE report. The export includes observed values, source lines, and previews of up to 100 rows per recorded flat table. Unrecorded steps and values cannot be recovered. The viewer also reads `sap-gui-run/1` JSON files from `%LOCALAPPDATA%\SAP-GUI-MCP\runs`. These can include table deltas and optional source snapshots.
+
+After editing `tools/history.html` or `tools/history-view.js`, run `node tools/sync-history.js` and `node --test test/history.test.js` to update and verify both ABAP distributions.
 
 ---
 
