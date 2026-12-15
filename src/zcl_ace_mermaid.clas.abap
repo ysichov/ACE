@@ -1221,6 +1221,10 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       `button.active{background:#164d80;color:white}section{margin:14px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef5fc;padding:12px}` &&
       `ul{list-style:none;border-left:1px solid #aec8db;margin:0 0 0 12px;padding-left:15px}li{padding:4px 0;white-space:nowrap}` &&
       `.lr li{display:flex;align-items:center}a,span{display:inline-block;padding:5px 9px;background:#e5f2ff;border-radius:4px;color:#134b7e;text-decoration:none}` &&
+      `code{white-space:pre-wrap;overflow-wrap:anywhere}.edge{color:#516778;font-size:13px}details,li{margin:6px 0}summary{cursor:pointer}` &&
+      `.formula-children,.expression-children{margin-left:22px;border-left:1px solid #b6cfdf;padding-left:10px}.lr details[open]>summary{display:inline-block}` &&
+      `.lr .formula-children{display:inline-block;vertical-align:middle}.data-composed{background:#edf5fc;padding:3px 6px;margin:1px;color:#124d81}` &&
+      `.data-composed:hover{border-color:#1262a3}.expression-change{margin:5px 0}li{white-space:normal}.formula-select-preview{display:none}` &&
       `a:hover{outline:1px solid #2f71ae}span{background:#fff1ce;color:#734810}small{color:#526979}strong{margin-right:12px}</style></head>` &&
       `<body><div id="tools"></div><section id="result"></section><div id="tree"></div><script id="model" type="application/json">` &&
       lv_json && `</script><script>` && formula_script( ) && `</script></body></html>`.
@@ -1248,17 +1252,14 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `  function clean(x) { return (x || '').replace(/^@/,'').replace(/^(?:DATA|FINAL)\(([^)]+)\)$/,'$1'); }` TO lt_js.
     APPEND `  function variable(x) { return /^(?:[A-Z_][\w~]*|<\w+>)(?:-[\w]+)*$/.test(x); }` TO lt_js.
     APPEND `  function matches(name,base) { return base && (name===base || name.indexOf(base+'-')===0); }` TO lt_js.
-    APPEND `  function node(label,expr,site,kids) { return {label:label,expr:expr,site:site,kids:kids||[]}; }` TO lt_js.
-    APPEND `  function leaf(x) { return node(x,x); }` TO lt_js.
+    APPEND `  function node(label,site,kids) { return {label,site,kids:kids||[]}; }` TO lt_js.
+    APPEND `  function leaf(x) { return node(x); }` TO lt_js.
     APPEND `  function choice(name,list) {` TO lt_js.
     APPEND `    if (!list.length) return leaf(name);` TO lt_js.
     APPEND `    if(list.length>64){truncated=true;list=list.slice(0,64);}` TO lt_js.
     APPEND `    if (list.length===1) return list[0];` TO lt_js.
-    APPEND `    var terms=list.map(function(n){return n.expr;}).join(' | ');` TO lt_js.
-    APPEND `    if(terms.length>4000){terms=terms.slice(0,4000)+'...';truncated=true;}` TO lt_js.
-    APPEND `    return node(name+' (possible sources)', 'ONE OF ['+terms+']',null,list);` TO lt_js.
+    APPEND `    return Object.assign(node(name,null,list),{alternatives:true});` TO lt_js.
     APPEND `  }` TO lt_js.
-    APPEND `  function group(s) { return /[ +*/]/.test(s)?'('+s+')':s; }` TO lt_js.
     APPEND `  function target(u,c) {` TO lt_js.
     APPEND `    var found = units.filter(function(v){` TO lt_js.
     APPEND `      if(v.KIND!==c.EVENT || v.NAME!==c.NAME) return false;` TO lt_js.
@@ -1270,13 +1271,20 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `  }` TO lt_js.
     APPEND `  units.forEach(function(u,ui){` TO lt_js.
     APPEND `    u.id=ui;` TO lt_js.
-    APPEND `    var stack=[];` TO lt_js.
+    APPEND `    var stack=[],guards=[];` TO lt_js.
     APPEND `    u.ROWS.forEach(function(s,i){` TO lt_js.
     APPEND `      s.unit=u; s.i=i;` TO lt_js.
     APPEND `      var op=s.T[0];` TO lt_js.
     APPEND `      if(/^(ENDIF|ENDCASE|ENDLOOP|ENDDO|ENDWHILE|ENDTRY|ENDSELECT)$/.test(op)) stack.pop();` TO lt_js.
     APPEND `      if(/^(IF|CASE|LOOP|DO|WHILE|TRY)$/.test(op)) stack.push(op+' '+s.LINE);` TO lt_js.
     APPEND `      if(/^(ELSE|ELSEIF|WHEN|CATCH)$/.test(op)&&stack.length) stack[stack.length-1]=op+' '+s.LINE;` TO lt_js.
+    APPEND `      guards.length=stack.length;` TO lt_js.
+    APPEND `      if(op==='IF'||op==='CASE')guards[stack.length-1]=s.T.join(' ')+'.';` TO lt_js.
+    APPEND `      if(/^(ELSE|ELSEIF|WHEN)$/.test(op)&&stack.length){` TO lt_js.
+    APPEND `        const first=guards[stack.length-1]||'';` TO lt_js.
+    APPEND `        guards[stack.length-1]=first.split(' / ')[0]+' / '+s.T.join(' ')+'.';` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      s.conditions=guards.filter(Boolean);` TO lt_js.
     APPEND `      s.path=stack.join('/');` TO lt_js.
     APPEND `      s.CALLS.forEach(function(c){` TO lt_js.
     APPEND `        c.to=target(u,c);` TO lt_js.
@@ -1293,7 +1301,11 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `      if(args&&args.length>1)x=args.join(' ');` TO lt_js.
     APPEND `      var child=args&&args.length>1?rhs(link.s,args,ctx,depth+1,''):` TO lt_js.
     APPEND `        variable(x)?walk(link.s.unit,x,link.s.i,ctx,depth+1):leaf(x);` TO lt_js.
-    APPEND `      res.push(node(name+' \u2190 '+x,child.expr,link.s,[child]));` TO lt_js.
+    APPEND `      const transfer=node(name,link.s,[child]);` TO lt_js.
+    APPEND `      transfer.raw=name+' = '+x+'.';` TO lt_js.
+    APPEND `      transfer.reads=[x];if(args&&args.length>1){transfer.reads=child.reads;transfer.kids=child.kids;}` TO lt_js.
+    APPEND `      if(variable(x)&&!child.site&&!child.alternatives)transfer.raw=name+' = ( '+x+' ).';` TO lt_js.
+    APPEND `      res.push(transfer);` TO lt_js.
     APPEND `    });` TO lt_js.
     APPEND `    return res;` TO lt_js.
     APPEND `  }` TO lt_js.
@@ -1315,7 +1327,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `    return walk(c.to,b.INNER+suffix,c.to.ROWS.length,frame,depth+1);` TO lt_js.
     APPEND `  }` TO lt_js.
     APPEND `  function rhs(s,parts,ctx,depth,suffix) {` TO lt_js.
-    APPEND `    var kids=[], result=[], used={};` TO lt_js.
+    APPEND `    var kids=[], used={}, reads=[], symbolic=[];` TO lt_js.
     APPEND `    // The scanner may combine the closing parenthesis and the method selector.` TO lt_js.
     APPEND `    if(parts[0]==='NEW'){` TO lt_js.
     APPEND `      var chain=parts.join(' ').match(/^NEW ([\w/]+) *\( *\) *-> *([\w~]+) *\( *(.*)$/);` TO lt_js.
@@ -1336,21 +1348,21 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `        if(candidates.length===1&&c.to&&outs.length===1&&!level){` TO lt_js.
     APPEND `          c.args=argumentsOf(c,parts.slice(i+1,end-1));` TO lt_js.
     APPEND `          var ret=output(s,c,outs[0],parts.length===end?suffix:'',ctx,depth);` TO lt_js.
-    APPEND `          kids.push(ret); result.push(group(ret.expr)); i=end-1; continue;` TO lt_js.
+    APPEND `          kids.push(ret);` TO lt_js.
+    APPEND `          const ref='RETURN_'+method+'_'+i;` TO lt_js.
+    APPEND `          symbolic.push(ref);reads.push(ref);i=end-1;continue;` TO lt_js.
     APPEND `        }` TO lt_js.
     APPEND `      }` TO lt_js.
     APPEND `      if(variable(x)&&parts[i+1]!=='='&&!/^(ABAP_TRUE|ABAP_FALSE|SPACE|AND|OR|NOT|MOD|DIV|CONV|VALUE|NEW|COND|WHEN|THEN|ELSE|INITIAL)$/.test(x)){` TO lt_js.
     APPEND `        if(parts.length===1) x+=suffix;` TO lt_js.
     APPEND `        if(!used[x]){` TO lt_js.
     APPEND `          used[x]=walk(s.unit,x,s.i,ctx,depth+1);` TO lt_js.
-    APPEND `          kids.push(used[x]);` TO lt_js.
+    APPEND `          kids.push(used[x]);reads.push(x);` TO lt_js.
     APPEND `        }` TO lt_js.
-    APPEND `        result.push(parts.length===1?used[x].expr:group(used[x].expr));` TO lt_js.
-    APPEND `      } else result.push(t);` TO lt_js.
+    APPEND `        symbolic.push(x);` TO lt_js.
+    APPEND `      } else {symbolic.push(t);}` TO lt_js.
     APPEND `    }` TO lt_js.
-    APPEND `    var text=result.join(' ');` TO lt_js.
-    APPEND `    if(text.length>4000){truncated=true;text=text.slice(0,4000)+'...';}` TO lt_js.
-    APPEND `    return node(parts.join(' '),text,s,kids);` TO lt_js.
+    APPEND `    return Object.assign(node(parts.join(' '),s,kids),{reads,symbolic});` TO lt_js.
     APPEND `  }` TO lt_js.
     APPEND `  function definition(s,name,ctx,depth) {` TO lt_js.
     APPEND `    var t=s.T, lhs=clean(t[0]), op=t[1], body=null;` TO lt_js.
@@ -1368,7 +1380,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `      var field=name.slice(dest.length+1), fields=t.slice(1,from).filter(function(a){return a!==','&&a!=='SINGLE';});` TO lt_js.
     APPEND `      if(field&&fields.indexOf('*')<0&&fields.indexOf(field)<0)return null;` TO lt_js.
     APPEND `      var source=t[from+1];` TO lt_js.
-    APPEND `      return node('From '+source+': '+(field||fields.join(' ')),source+'.'+(field||fields.join(' ')),s);` TO lt_js.
+    APPEND `      return node(name,s);` TO lt_js.
     APPEND `    } else {` TO lt_js.
     APPEND `      var alternatives=[];` TO lt_js.
     APPEND `      s.CALLS.forEach(function(c){` TO lt_js.
@@ -1382,15 +1394,21 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `      });` TO lt_js.
     APPEND `      if(!alternatives.length)return null;` TO lt_js.
     APPEND `      var alt=choice(name,alternatives);` TO lt_js.
-    APPEND `      body=node(name,alt.expr,s,[alt]);` TO lt_js.
+    APPEND `      body=node(name,s,[alt]);body.transfer=true;` TO lt_js.
     APPEND `    }` TO lt_js.
-    APPEND `    body.label=t.join(' ');` TO lt_js.
+    APPEND `    body.label=t.join(' ');body.variable=name;` TO lt_js.
+    APPEND `    if(body.symbolic){` TO lt_js.
+    APPEND `      const alias=body.symbolic.length===1&&body.kids.length===1;` TO lt_js.
+    APPEND `      if(alias&&(body.kids[0].site||body.kids[0].alternatives))body.transfer=true;` TO lt_js.
+    APPEND `      const right=body.symbolic.join(' ');` TO lt_js.
+    APPEND `      body.raw=name+' = '+(alias&&!body.transfer?'( '+right+' )':right)+'.';` TO lt_js.
+    APPEND `    }` TO lt_js.
     APPEND `    return body;` TO lt_js.
     APPEND `  }` TO lt_js.
     APPEND `  function walk(u,name,before,ctx,depth) {` TO lt_js.
     APPEND `    var local=[u.id,name,before].join(':'), key=local+'@'+(ctx?ctx.key:'');` TO lt_js.
     APPEND `    if(memo[key])return memo[key];` TO lt_js.
-    APPEND `    if(active[key]||depth>48||--budget<0){truncated=true;return node(name+' (cycle or limit)',name);}` TO lt_js.
+    APPEND `    if(active[key]||depth>48||--budget<0){truncated=true;return node(name+' (cycle or limit)');}` TO lt_js.
     APPEND `    active[key]=true;` TO lt_js.
     APPEND `    var choices=[],done=false,path=before<u.ROWS.length?u.ROWS[before].path:'';` TO lt_js.
     APPEND `    for(var i=before-1;i>=0;i--){` TO lt_js.
@@ -1420,82 +1438,932 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND `  return {root:root,truncated:truncated,missing:!roots.length,units:roots};` TO lt_js.
     APPEND `}` TO lt_js.
     APPEND `function renderFormula(data) {` TO lt_js.
-    APPEND `  var tools=document.getElementById('tools'), result=document.getElementById('result'), tree=document.getElementById('tree');` TO lt_js.
+    APPEND `  const tools=document.getElementById('tools'), result=document.getElementById('result'), tree=document.getElementById('tree');` TO lt_js.
     APPEND `  function put(parent,tag,text){` TO lt_js.
-    APPEND `    var el=document.createElement(tag);` TO lt_js.
+    APPEND `    const el=document.createElement(tag);` TO lt_js.
     APPEND `    el.textContent=text||'';` TO lt_js.
     APPEND `    parent.appendChild(el);` TO lt_js.
     APPEND `    return el;` TO lt_js.
     APPEND `  }` TO lt_js.
-    APPEND `  function link(parent,n,label) {` TO lt_js.
-    APPEND `    if(!n.site)return put(parent,'span',label);` TO lt_js.
-    APPEND `    var s=n.site, u=s.unit, loc=(u.CLS||u.PROG)+' / '+u.NAME+'  L'+s.LINE;` TO lt_js.
-    APPEND `    var el=put(parent,'a',label+'    ['+loc+']');` TO lt_js.
-    APPEND `    el.href='sapevent:acecalc_'+s.ID;` TO lt_js.
-    APPEND `    el.title=s.T.join(' ');` TO lt_js.
-    APPEND `    return el;` TO lt_js.
-    APPEND `  }` TO lt_js.
-    APPEND `  var name=data.VAR, model=derive(data,name), mode='Derivation', depth=4, fields=[name];` TO lt_js.
-    APPEND `  model.units.forEach(function(u){u.ROWS.forEach(function(s){s.T.forEach(function(t){` TO lt_js.
-    APPEND `    if(t.indexOf(data.VAR+'-')===0&&/^[\w-]+$/.test(t)&&fields.indexOf(t)<0)fields.push(t);` TO lt_js.
-    APPEND `  });});});` TO lt_js.
+    APPEND `  let name=data.VAR, mode='Derivation', depth=1, model, graph, derivation;` TO lt_js.
     APPEND `  put(tools,'strong',(data.CLS||data.KIND)+' / '+data.NAME);` TO lt_js.
-    APPEND `  var select=put(tools,'select');` TO lt_js.
-    APPEND `  fields.forEach(function(x){put(select,'option',x);});` TO lt_js.
-    APPEND `  select.onchange=function(){name=select.value;model=derive(data,name);draw();};` TO lt_js.
-    APPEND `  var a=put(tools,'button','Derivation'),b=put(tools,'button','Expression');` TO lt_js.
-    APPEND `  a.onclick=function(){mode='Derivation';draw();};` TO lt_js.
-    APPEND `  b.onclick=function(){mode='Expression';draw();};` TO lt_js.
-    APPEND `  var controls=put(tools,'label',' Depth ');` TO lt_js.
-    APPEND `  var less=put(controls,'button','-'), count=put(controls,'small'), more=put(controls,'button','+'), all=put(controls,'button');` TO lt_js.
-    APPEND `  less.onclick=function(){depth=Math.max(0,Math.min(depth,max)-1);draw();};` TO lt_js.
-    APPEND `  more.onclick=function(){depth=Math.min(max,depth+1);draw();};` TO lt_js.
-    APPEND `  all.onclick=function(){depth=depth>=max?0:max;draw();};` TO lt_js.
-    APPEND `  var max=0;` TO lt_js.
-    APPEND `  function draw(){` TO lt_js.
-    APPEND `    result.textContent='';tree.textContent='';` TO lt_js.
-    APPEND `    tree.className=data.DIRECTION==='LR'?'lr':'';` TO lt_js.
-    APPEND `    a.className=mode==='Derivation'?'active':'';` TO lt_js.
-    APPEND `    b.className=mode==='Expression'?'active':'';` TO lt_js.
-    APPEND `    controls.style.display=mode==='Expression'?'none':'';` TO lt_js.
-    APPEND `    if(model.missing){put(result,'span','No implementation in the current analysis.');return;}` TO lt_js.
-    APPEND `    if(!model.root.site&&!model.root.kids.length){put(result,'span','No assignment or caller found for '+name+' in the current analysis.');return;}` TO lt_js.
-    APPEND `    put(result,'small','Static analysis. ONE OF denotes possible sources.'+(model.truncated?' Analysis limit reached.':''));` TO lt_js.
-    APPEND `    if(mode==='Expression'){` TO lt_js.
-    APPEND `      put(result,'pre',name+' = '+model.root.expr);` TO lt_js.
-    APPEND `      put(result,'strong','Calculation steps');` TO lt_js.
-    APPEND `    }` TO lt_js.
-    APPEND `    var shown=[], steps=[], nstep=0;` TO lt_js.
-    APPEND `    max=0;` TO lt_js.
-    APPEND `    function visit(n,parent,level) {` TO lt_js.
-    APPEND `      max=Math.max(max,level);` TO lt_js.
-    APPEND `      var repeated=shown.indexOf(n)>=0;` TO lt_js.
-    APPEND `      var li=parent&&put(parent,'li'), sub=null;` TO lt_js.
-    APPEND `      if(li){` TO lt_js.
-    APPEND `        if(n.kids.length&&!repeated){` TO lt_js.
-    APPEND `          var btn=put(li,'button',level>=depth?'+':'-');` TO lt_js.
-    APPEND `          btn.onclick=function(){var closed=sub.style.display==='none';sub.style.display=closed?'':'none';btn.textContent=closed?'-':'+';};` TO lt_js.
-    APPEND `        }` TO lt_js.
-    APPEND `        link(li,n,(repeated?'\u21aa ':'')+n.label);` TO lt_js.
-    APPEND `        if(n.kids.length&&!repeated){` TO lt_js.
-    APPEND `          sub=put(li,'ul');` TO lt_js.
-    APPEND `          if(level>=depth)sub.style.display='none';` TO lt_js.
-    APPEND `        }` TO lt_js.
-    APPEND `      }` TO lt_js.
-    APPEND `      if(repeated)return;` TO lt_js.
-    APPEND `      shown.push(n);` TO lt_js.
-    APPEND `      n.kids.forEach(function(child){visit(child,sub,level+1);});` TO lt_js.
-    APPEND `      if(n.site&&steps.indexOf(n.site.ID)<0){` TO lt_js.
-    APPEND `        steps.push(n.site.ID);` TO lt_js.
-    APPEND `        if(mode==='Expression')link(put(tree,'div'),n,(++nstep)+'. '+n.site.T.join(' '));` TO lt_js.
-    APPEND `      }` TO lt_js.
-    APPEND `    }` TO lt_js.
-    APPEND `    visit(model.root,mode==='Derivation'?put(tree,'ul'):null,0);` TO lt_js.
-    APPEND `    count.textContent=' '+Math.min(max,depth)+' / '+max+' ';` TO lt_js.
-    APPEND `    all.textContent=depth>=max?'Collapse all':'Expand all';` TO lt_js.
+    APPEND `  const select=put(tools,'select');` TO lt_js.
+    APPEND `  const buttons=['Derivation','Expression','Optimized'].map(label=>{` TO lt_js.
+    APPEND `    const button=put(tools,'button',label);` TO lt_js.
+    APPEND `    button.onclick=()=>{mode=label;draw();};` TO lt_js.
+    APPEND `    return button;` TO lt_js.
+    APPEND `  });` TO lt_js.
+    APPEND `  const controls=put(tools,'label',' Depth ');` TO lt_js.
+    APPEND `  const less=put(controls,'button','-'), count=put(controls,'small'), more=put(controls,'button','+'), all=put(controls,'button');` TO lt_js.
+    APPEND `  less.onclick=()=>{depth=Math.max(0,depth-1);expand();};` TO lt_js.
+    APPEND `  more.onclick=()=>{depth=Math.min(derivation.maxLevel,depth+1);expand();};` TO lt_js.
+    APPEND `  all.onclick=()=>{depth=depth>=derivation.maxLevel?0:derivation.maxLevel;expand();};` TO lt_js.
+    APPEND `  function expand(){` TO lt_js.
+    APPEND `    count.textContent=' '+depth+' / '+derivation.maxLevel+' ';` TO lt_js.
+    APPEND `    all.textContent=depth>=derivation.maxLevel?'Collapse all':'Expand all';` TO lt_js.
+    APPEND `    tree.querySelectorAll('details[data-level]').forEach(el=>{el.open=Number(el.dataset.level)<depth;});` TO lt_js.
     APPEND `  }` TO lt_js.
-    APPEND `  draw();` TO lt_js.
+    APPEND `  function draw(){` TO lt_js.
+    APPEND `    tree.textContent='';result.textContent='';` TO lt_js.
+    APPEND `    buttons.forEach(btn=>btn.className=mode===btn.textContent?'active':'');` TO lt_js.
+    APPEND `    controls.style.display=mode==='Derivation'?'':'none';` TO lt_js.
+    APPEND `    tree.className=mode==='Derivation'&&data.DIRECTION==='LR'?'lr':'';` TO lt_js.
+    APPEND `    if(model.truncated)put(result,'small','Analysis limit reached. Some inputs could not be resolved.');` TO lt_js.
+    APPEND `    if(mode==='Derivation'){` TO lt_js.
+    APPEND `      tree.innerHTML=vertex.formulaPane(graph,derivation);` TO lt_js.
+    APPEND `      expand();` TO lt_js.
+    APPEND `    }else{` TO lt_js.
+    APPEND `      tree.innerHTML=vertex.expressionPane(derivation);` TO lt_js.
+    APPEND `      tree.querySelectorAll('.vx-analysis-whole,.vx-analysis-optimized').forEach(el=>{` TO lt_js.
+    APPEND `        el.hidden=el.classList.contains('vx-analysis-whole')!==(mode==='Expression');` TO lt_js.
+    APPEND `      });` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  tree.onclick=event=>{` TO lt_js.
+    APPEND `    const button=event.target.closest('button[data-node]');` TO lt_js.
+    APPEND `    if(!button)return;` TO lt_js.
+    APPEND `    event.preventDefault();` TO lt_js.
+    APPEND `    const id=graph.links[button.dataset.node];` TO lt_js.
+    APPEND `    if(id)window.location.href='sapevent:acecalc_'+id;` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  function analyze(){` TO lt_js.
+    APPEND `    model=derive(data,name);` TO lt_js.
+    APPEND `    graph=vertexGraph(model,name,data);` TO lt_js.
+    APPEND `    derivation=vertex.formula(graph);` TO lt_js.
+    APPEND `    depth=Math.min(1,derivation.maxLevel);` TO lt_js.
+    APPEND `    draw();` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  analyze();` TO lt_js.
+    APPEND `  const fields=new Set([name]);` TO lt_js.
+    APPEND `  model.units.forEach(u=>u.ROWS.forEach(s=>s.T.forEach(t=>{` TO lt_js.
+    APPEND `    if(t.startsWith(data.VAR+'-')&&/^[\w-]+$/.test(t))fields.add(t);` TO lt_js.
+    APPEND `  })));` TO lt_js.
+    APPEND `  fields.forEach(x=>put(select,'option',x));` TO lt_js.
+    APPEND `  select.onchange=()=>{name=select.value;analyze();};` TO lt_js.
     APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `// Only bridge the SAP scan to the graph contract. VERTEX owns both readings.` TO lt_js.
+    APPEND `function vertexGraph(model,name,data){` TO lt_js.
+    APPEND `  const nodes=[],edges=[],links={},cache=new Map();` TO lt_js.
+    APPEND `  function add(kind,text,site){` TO lt_js.
+    APPEND `    const u=site&&site.unit;` TO lt_js.
+    APPEND `    const node={id:'n'+nodes.length,kind,text,source:u&&(u.INC||u.PROG),line:site&&site.LINE,` TO lt_js.
+    APPEND `      location:u?(u.CLS||u.PROG)+'->'+u.NAME:''};` TO lt_js.
+    APPEND `    if(site)links[node.id]=site.ID;` TO lt_js.
+    APPEND `    nodes.push(node);` TO lt_js.
+    APPEND `    return node;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  function edge(a,b,label='operand'){edges.push({from:a.id,to:b.id,label});}` TO lt_js.
+    APPEND `  function value(n,operand){` TO lt_js.
+    APPEND `    let byName=cache.get(n);` TO lt_js.
+    APPEND `    if(!byName){byName=new Map();cache.set(n,byName);}` TO lt_js.
+    APPEND `    if(byName.has(operand))return byName.get(operand);` TO lt_js.
+    APPEND `    const v=add('value',operand,n.site);` TO lt_js.
+    APPEND `    byName.set(operand,v);` TO lt_js.
+    APPEND `    function define(branch){` TO lt_js.
+    APPEND `      if(branch.alternatives){branch.kids.forEach(define);return;}` TO lt_js.
+    APPEND `      if(!branch.site)return;` TO lt_js.
+    APPEND `      const s=branch.site;` TO lt_js.
+    APPEND `      if(branch.transfer){` TO lt_js.
+    APPEND `        branch.kids.forEach(define);` TO lt_js.
+    APPEND `        return;` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      const sql=s.T[0]==='SELECT';` TO lt_js.
+    APPEND `      const statement=branch.raw||s.T.join(' ')+'.';` TO lt_js.
+    APPEND `      const d=add(sql?'select':'calculation',statement,s);` TO lt_js.
+    APPEND `      edge(d,v,'definition');` TO lt_js.
+    APPEND `      for(const condition of s.conditions||[])edge(add('condition',condition,s),d,'execution condition');` TO lt_js.
+    APPEND `      branch.kids.forEach((child,i)=>{` TO lt_js.
+    APPEND `        const read=branch.reads&&branch.reads[i]||child.variable||child.label;` TO lt_js.
+    APPEND `        edge(value(child,read),d);` TO lt_js.
+    APPEND `      });` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    define(n);` TO lt_js.
+    APPEND `    return v;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  const root=value(model.root,name);` TO lt_js.
+    APPEND `  const selected=model.units[0]?.ROWS.find(s=>s.IDX===data.UPTO);` TO lt_js.
+    APPEND `  links.formularoot=selected?.ID||links[root.id];` TO lt_js.
+    APPEND `  return {root:root.id,selectedVariable:name,selectedProgram:data.CLS||model.units[0]?.PROG,` TO lt_js.
+    APPEND `    selectedSource:data.INC,selectedLine:selected?.LINE,nodes,edges,links,pipeline:data.PIPELINE};` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `/* VERTEX` TO lt_js.
+    APPEND `MIT License` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `Copyright (c) 2026 Yurii Sychov` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `Permission is hereby granted, free of charge, to any person obtaining a copy` TO lt_js.
+    APPEND `of this software and associated documentation files (the "Software"), to deal` TO lt_js.
+    APPEND `in the Software without restriction, including without limitation the rights` TO lt_js.
+    APPEND `to use, copy, modify, merge, publish, distribute, sublicense, and/or sell` TO lt_js.
+    APPEND `copies of the Software, and to permit persons to whom the Software is` TO lt_js.
+    APPEND `furnished to do so, subject to the following conditions:` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `The above copyright notice and this permission notice shall be included in all` TO lt_js.
+    APPEND `copies or substantial portions of the Software.` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR` TO lt_js.
+    APPEND `IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,` TO lt_js.
+    APPEND `FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE` TO lt_js.
+    APPEND `AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER` TO lt_js.
+    APPEND `LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,` TO lt_js.
+    APPEND `OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE` TO lt_js.
+    APPEND `SOFTWARE.` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `*/` TO lt_js.
+    APPEND `const vertex=(function(){const modules={},process={env:{}};function require(id){return modules[id];}` TO lt_js.
+    APPEND `modules['./value-origin-tokens']=(function(module){` TO lt_js.
+    APPEND `"use strict";` TO lt_js.
+    APPEND `// Token punctuation adapter and local test-fixture scanner. SAP statement boundaries come from ACE.` TO lt_js.
+    APPEND `const letter = c => !!c && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c === '_' || c === '/');` TO lt_js.
+    APPEND `const digit = c => !!c && c >= '0' && c <= '9';` TO lt_js.
+    APPEND `const wordPart = c => letter(c) || digit(c);` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `function tokenize(source) {` TO lt_js.
+    APPEND `  const tokens = []; let pos = 0, line = 1, lineStart = true;` TO lt_js.
+    APPEND `  const put = (kind, value, atLine) => tokens.push({ kind, value, line: atLine, offset: pos - value.length, endOffset: pos });` TO lt_js.
+    APPEND `  while (pos < source.length) {` TO lt_js.
+    APPEND `    const c = source[pos];` TO lt_js.
+    APPEND `    if (c === '\r') { pos++; continue; }` TO lt_js.
+    APPEND `    if (c === '\n') { line++; lineStart = true; pos++; continue; }` TO lt_js.
+    APPEND `    if (c === ' ' || c === '\t') { pos++; continue; }` TO lt_js.
+    APPEND `    if (c === '"' || (c === '*' && lineStart)) { while (pos < source.length && source[pos] !== '\n') pos++; continue; }` TO lt_js.
+    APPEND `    lineStart = false;` TO lt_js.
+    APPEND `    if (c === "'" || c.charCodeAt(0) === 96 || c === '|') {` TO lt_js.
+    APPEND `      const quote = c, atLine = line; let value = c; pos++;` TO lt_js.
+    APPEND `      while (pos < source.length) {` TO lt_js.
+    APPEND `        const next = source[pos++]; value += next;` TO lt_js.
+    APPEND `        if (next === '\n') line++;` TO lt_js.
+    APPEND `        if (next === quote) { if (source[pos] === quote) value += source[pos++]; else break; }` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      put('literal', value, atLine); continue;` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    if ((letter(c) && (c !== '/' || letter(source[pos + 1]))) || (c === '<' && letter(source[pos + 1]))) {` TO lt_js.
+    APPEND `      const atLine = line; let value = c; pos++;` TO lt_js.
+    APPEND `      if (c === '<') { while (pos < source.length && source[pos] !== '>') value += source[pos++]; if (source[pos] === '>') value += source[pos++]; }` TO lt_js.
+    APPEND `      else while (wordPart(source[pos])) value += source[pos++];` TO lt_js.
+    APPEND `      put('word', value, atLine); continue;` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    if (digit(c)) {` TO lt_js.
+    APPEND `      const atLine = line; let value = c; pos++;` TO lt_js.
+    APPEND `      while (digit(source[pos])) value += source[pos++];` TO lt_js.
+    APPEND `      if (source[pos] === '.' && digit(source[pos + 1])) { value += source[pos++]; while (digit(source[pos])) value += source[pos++]; }` TO lt_js.
+    APPEND `      put('number', value, atLine); continue;` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    const pair = source.slice(pos, pos + 2);` TO lt_js.
+    APPEND `    if (['->', '=>', '<=', '>=', '<>', '+=', '-=', '*=', '/='].includes(pair)) { pos += 2; put('symbol', pair, line); continue; }` TO lt_js.
+    APPEND `    pos++; put('symbol', c, line);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return tokens;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `function printable(tokens) {` TO lt_js.
+    APPEND `  let text = '';` TO lt_js.
+    APPEND `  for (const token of tokens) {` TO lt_js.
+    APPEND `    const noSpaceBefore = ['.', ',', ')', ']', '}'].includes(token.value);` TO lt_js.
+    APPEND `    const noSpaceAfter = text.endsWith('(') || text.endsWith('[') || text.endsWith('{');` TO lt_js.
+    APPEND `    text += !text || noSpaceBefore || noSpaceAfter ? token.value : ' ' + token.value;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return text;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `function statement(tokens) { return { tokens, line: tokens[0] ? tokens[0].line : 1, end: tokens.length ? tokens[tokens.length - 1].line : 1, text: printable(tokens) }; }` TO lt_js.
+    APPEND `function statements(source) { const result = [], tokens = tokenize(source); let current = []; for (const token of tokens) { current.push(token); if (token.kind === 'symbol' && token.value ==` &&
+           `= '.') { result.push(statement(current)); current = []; } } if (current.length) result.push(statement(current)); return result; }` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `module.exports = { tokenize, statements, printable };` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `return module.exports;})({exports:{}});` TO lt_js.
+    APPEND `modules['./value-origin-model']=(function(module){` TO lt_js.
+    APPEND `const U = value => String(value || '').toUpperCase();` TO lt_js.
+    APPEND `const words = new Set(('ABAP_TRUE ABAP_FALSE SPACE INITIAL AND OR NOT IS BOUND EQ NE GT GE LT LE ' +` TO lt_js.
+    APPEND `  'IF ELSE ELSEIF ENDIF CASE WHEN OTHERS ENDCASE LOOP AT INTO ASSIGNING ENDLOOP DO ENDDO WHILE ENDWHILE TRY CATCH ENDTRY ' +` TO lt_js.
+    APPEND `  'DATA FINAL CONSTANTS STATICS TYPE LIKE REF TO VALUE NEW CONV CAST COND SWITCH CORRESPONDING BASE ' +` TO lt_js.
+    APPEND `  'IMPORTING EXPORTING CHANGING RECEIVING RETURNING OPTIONAL DEFAULT PREFERRED PARAMETER ' +` TO lt_js.
+    APPEND `  'SELECT SINGLE FROM JOIN ON WHERE AS TABLE FIELDS ORDER BY UP DOWN ASCENDING DESCENDING ' +` TO lt_js.
+    APPEND `  'REPORT START-OF-SELECTION WRITE CLEAR MOVE ADD SUBTRACT MULTIPLY DIVIDE COMPUTE ' +` TO lt_js.
+    APPEND `  'CLASS INTERFACE ENDCLASS ENDINTERFACE DEFINITION IMPLEMENTATION PUBLIC PRIVATE PROTECTED SECTION ' +` TO lt_js.
+    APPEND `  'METHOD METHODS CLASS-METHODS ENDMETHOD INTERFACES ENDSELECT CHECK RETURN EXIT CONTINUE ' +` TO lt_js.
+    APPEND `  'FORM ENDFORM FUNCTION ENDFUNCTION CALL TRANSPORTING NO ROWS CLIENT SPECIFIED DISTINCT GROUP HAVING WHEN THEN ELSE PARAMETERS RADIOBUTTON DEFAULT').split(' '));` TO lt_js.
+    APPEND `const modes = new Set(['IMPORTING', 'EXPORTING', 'CHANGING', 'RETURNING', 'RECEIVING']);` TO lt_js.
+    APPEND `const cache = new Map();` TO lt_js.
+    APPEND `const word = t => t && t.kind === 'word';` TO lt_js.
+    APPEND `const variable = t => word(t) && !words.has(U(t.value));` TO lt_js.
+    APPEND `const text = ts => ts.map(t => t.value).join(' ').split(' .').join('.').split('( ').join('(').split(' )').join(')');` TO lt_js.
+    APPEND `const val = (ts, i) => U(ts[i]?.value);` TO lt_js.
+    APPEND `const find = (ts, value, start = 0) => ts.findIndex((t, i) => i >= start && U(t.value) === value);` TO lt_js.
+    APPEND `function close(ts, at) { if (at < 0) return -1; let depth = 0; for (let i = at; i < ts.length; i++) { if (ts[i].value === '(') depth++; if (ts[i].value === ')' && --depth === 0) return i; } ` &&
+           `return -1; }` TO lt_js.
+    APPEND `function pathAt(ts, i) {` TO lt_js.
+    APPEND `  if (!word(ts[i])) return null;` TO lt_js.
+    APPEND `  let name = U(ts[i].value), end = i + 1;` TO lt_js.
+    APPEND `  while (['-', '~'].includes(ts[end]?.value) && word(ts[end + 1]) && ts[end - 1].endOffset === ts[end].offset && ts[end].endOffset === ts[end + 1].offset) {` TO lt_js.
+    APPEND `    name += ts[end].value + U(ts[end + 1].value); end += 2;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return { name, end };` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `function onlyPath(ts) { if (ts[0]?.value === '@') ts = ts.slice(1); const p = pathAt(ts, 0); return p && p.end === ts.length ? p.name : null; }` TO lt_js.
+    APPEND `// The variables an expression reads, each with the tokens it stands in: [{ name, from, to }], ``to`` past the last token.` TO lt_js.
+    APPEND `function variablePaths(ts) {` TO lt_js.
+    APPEND `  const result = [];` TO lt_js.
+    APPEND `  for (let i = 0; i < ts.length; i++) {` TO lt_js.
+    APPEND `    const p = pathAt(ts, i); if (!p) continue;` TO lt_js.
+    APPEND `    if (variable(ts[i]) && !['TYPE', 'LIKE', 'AS', 'NEW', 'CONV', 'CAST'].includes(val(ts, i - 1)) && !['(', '=>', '~'].includes(ts[p.end]?.value)) result.push({ name: p.name, from: i, to: p` &&
+           `.end });` TO lt_js.
+    APPEND `    i = p.end - 1;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return result;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `function refs(ts) { return [...new Set(variablePaths(ts).map(path => path.name))]; }` TO lt_js.
+    APPEND `function contains(base, target) { return target === base || target.startsWith(base + '-'); }` TO lt_js.
+    APPEND `function assignment(ts) {` TO lt_js.
+    APPEND `  let depth = 0, equal = -1;` TO lt_js.
+    APPEND `  for (let i = 0; i < ts.length; i++) { if (ts[i].value === '(') depth++; if (ts[i].value === ')') depth--; if (!depth && ['=', '+=', '-=', '*=', '/='].includes(ts[i].value)) { equal = i; br` &&
+           `eak; } }` TO lt_js.
+    APPEND `  if (equal > 0 && !['IF', 'ELSEIF', 'CHECK', 'WHILE', 'SELECT', 'WHEN', 'LOOP'].includes(val(ts, 0))) {` TO lt_js.
+    APPEND `    const start = ['DATA', 'FINAL'].includes(val(ts, 0)) ? 2 : val(ts, 0) === 'COMPUTE' ? 1 : 0;` TO lt_js.
+    APPEND `    const p = pathAt(ts, start);` TO lt_js.
+    APPEND `    if (p && (p.end === equal || (start === 2 && p.end === equal - 1))) return { name: p.name, expression: ts.slice(equal + 1), compound: ts[equal].value !== '=' };` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  if (val(ts, 0) === 'MOVE') { const to = find(ts, 'TO'), p = pathAt(ts, to + 1); if (p) return { name: p.name, expression: ts.slice(1, to) }; }` TO lt_js.
+    APPEND `  if (['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE'].includes(val(ts, 0))) {` TO lt_js.
+    APPEND `    const left = ['MULTIPLY', 'DIVIDE'].includes(val(ts, 0)), at = find(ts, left ? 'BY' : val(ts, 0) === 'ADD' ? 'TO' : 'FROM');` TO lt_js.
+    APPEND `    const p = pathAt(ts, left ? 1 : at + 1); if (p) return { name: p.name, expression: left ? ts.slice(at + 1) : ts.slice(1, at), compound: true };` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return null;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `module.exports={assignment,variablePaths};` TO lt_js.
+    APPEND `return module.exports;})({exports:{}});` TO lt_js.
+    APPEND `modules['./value-origin-linter']=(function(module){` TO lt_js.
+    APPEND `module.exports={parsedTokens:require('./value-origin-tokens').tokenize};` TO lt_js.
+    APPEND `return module.exports;})({exports:{}});` TO lt_js.
+    APPEND `modules['./value-origin-formula']=(function(module){` TO lt_js.
+    APPEND `"use strict";` TO lt_js.
+    APPEND `/* The derivation of a value as formulas: the one algorithm behind the Formula view of Value origin and of the debugger's` TO lt_js.
+    APPEND `   analysis. It reads the analysis graph (nodes, edges, root, flowBounds) and gives the formula graph - one node per` TO lt_js.
+    APPEND `   definition, with the level it is first reached at - and the tree of the derivation, a definition under every` TO lt_js.
+    APPEND `   branch that reads it. How the tree is drawn is the view's own. */` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `// How deep a routine stands in the calls from the entry program.` TO lt_js.
+    APPEND `function scopeStacks(graph) {` TO lt_js.
+    APPEND `  const scopeKey = label => String(label || '').replace(/->/g, '→').toUpperCase();` TO lt_js.
+    APPEND `  const callsFrom = new Map();` TO lt_js.
+    APPEND `  for (const call of graph.calls || []) {` TO lt_js.
+    APPEND `    const from = scopeKey(call.caller);` TO lt_js.
+    APPEND `    if (!callsFrom.has(from)) callsFrom.set(from, new Set());` TO lt_js.
+    APPEND `    for (const target of call.targets || []) callsFrom.get(from).add(scopeKey(target.label));` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  const scopeDepth = new Map();` TO lt_js.
+    APPEND `  {` TO lt_js.
+    APPEND `    const entry = String(graph.selectedProgram || '').toUpperCase();` TO lt_js.
+    APPEND `    const queue = [...callsFrom.keys()].filter(key => key === entry || key.startsWith(entry + '→'));` TO lt_js.
+    APPEND `    queue.forEach(key => scopeDepth.set(key, 0));` TO lt_js.
+    APPEND `    while (queue.length) {` TO lt_js.
+    APPEND `      const from = queue.shift(), depth = scopeDepth.get(from) || 0;` TO lt_js.
+    APPEND `      for (const to of callsFrom.get(from) || []) {` TO lt_js.
+    APPEND `        if (scopeDepth.has(to) && scopeDepth.get(to) <= depth + 1) continue;` TO lt_js.
+    APPEND `        scopeDepth.set(to, depth + 1);` TO lt_js.
+    APPEND `        queue.push(to);` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  const stackOfScope = label => scopeDepth.get(scopeKey(label)) ?? 0;` TO lt_js.
+    APPEND `  const maxStack = Math.max(0, ...scopeDepth.values());` TO lt_js.
+    APPEND `  return { stackOfScope, maxStack };` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `/* CONV and CAST change the type of a value, not what it is computed from: they are left out of a formula, and the brackets` TO lt_js.
+    APPEND `   round the converted expression stay only where they hold more than one operand. Returns the indexes of tokens to drop. */` TO lt_js.
+    APPEND `function conversions(tokens) {` TO lt_js.
+    APPEND `  const { variablePaths } = require('./value-origin-model');` TO lt_js.
+    APPEND `  const dropped = [];` TO lt_js.
+    APPEND `  for (let i = 0; i < tokens.length; i++) {` TO lt_js.
+    APPEND `    const word = String(tokens[i].value).toUpperCase();` TO lt_js.
+    APPEND `    if (word !== 'CONV' && word !== 'CAST') { continue; }` TO lt_js.
+    APPEND `    const open = tokens.findIndex((token, j) => j > i && j <= i + 3 && token.value === '(');` TO lt_js.
+    APPEND `    if (open < 0) { continue; }` TO lt_js.
+    APPEND `    let depth = 0, close = -1;` TO lt_js.
+    APPEND `    for (let j = open; j < tokens.length; j++) { if (tokens[j].value === '(') depth++; if (tokens[j].value === ')' && --depth === 0) { close = j; break; } }` TO lt_js.
+    APPEND `    if (close < 0) { continue; }` TO lt_js.
+    APPEND `    const inner = tokens.slice(open + 1, close), paths = variablePaths(inner);` TO lt_js.
+    APPEND `    const simple = inner.length === 1 || (paths.length === 1 && paths[0].from === 0 && paths[0].to === inner.length);` TO lt_js.
+    APPEND `    for (let j = i; j < open; j++) { dropped.push(j); }` TO lt_js.
+    APPEND `    if (simple) { dropped.push(open, close); }` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return dropped;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `// A statement's text without its conversions.` TO lt_js.
+    APPEND `function withoutConversions(text) {` TO lt_js.
+    APPEND `  const tokens = require('./value-origin-tokens').tokenize(text), dropped = conversions(tokens);` TO lt_js.
+    APPEND `  if (!dropped.length) { return text; }` TO lt_js.
+    APPEND `  let out = '', at = 0;` TO lt_js.
+    APPEND `  for (const index of dropped) { out += text.slice(at, tokens[index].offset); at = tokens[index].endOffset; }` TO lt_js.
+    APPEND `  return (out + text.slice(at)).split(/\s+/).join(' ').trim();` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `/* keep: which definitions take part - all of them for the analysis; for a recorded run only those whose statement the` TO lt_js.
+    APPEND `   run executed, so the formula is the one calculation the run made, with no alternatives. ran, when given, marks each` TO lt_js.
+    APPEND `   definition of the tree with what a recorded run made of it instead (see value-origin-path): ran, not run, or a` TO lt_js.
+    APPEND `   SELECT that found nothing. */` TO lt_js.
+    APPEND `function formula(graph, keep = () => true, ran = null) {` TO lt_js.
+    APPEND `  const { stackOfScope } = scopeStacks(graph);` TO lt_js.
+    APPEND `  const bseById = new Map((graph.nodes || []).map(node => [node.id, node]));` TO lt_js.
+    APPEND `  const canonical = value => String(value || '').toUpperCase().replace(/\s+/g, '');` TO lt_js.
+    APPEND `  const formulaGraph = { nodes: [], edges: [] };` TO lt_js.
+    APPEND `  // A formula node is read as an expression, not as the statement it came from.` TO lt_js.
+    APPEND `  // An assignment already reads as one; a SELECT is reduced to what it takes` TO lt_js.
+    APPEND `  // and where from, because its projection is not part of the derivation.` TO lt_js.
+    APPEND `  const formulaLabel = (value, operand) => {` TO lt_js.
+    APPEND `    const flat = String(value || '').replace(/\s+/g, ' ').trim();` TO lt_js.
+    APPEND `    if (!/^SELECT\b/i.test(flat)) return withoutConversions(flat);` TO lt_js.
+    APPEND `    const table = /\bFROM\s+([\w~\/]+)/i.exec(flat)?.[1] || '?';` TO lt_js.
+    APPEND `    const fields = flat.replace(/^SELECT\s+(?:SINGLE\s+)?/i, '').split(/\bFROM\b/i)[0]` TO lt_js.
+    APPEND `      .split(',').map(field => field.trim().split(/\s+AS\s+/i).at(-1)).filter(Boolean);` TO lt_js.
+    APPEND `    const shown = fields.length > 3 ? fields.slice(0, 3).join(', ') + ', … (' + fields.length + ')' : fields.join(', ');` TO lt_js.
+    APPEND `    return (operand ? operand + ' ← ' : '') + 'From ' + table + ': ' + shown;` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const isInvocationResult = node => node?.kind === 'calculation' && /=\s*(?:NEW\s+)?[A-Za-z_]\w*(?:\s*\([^)]*\))?\s*(?:->|=>)/i.test(node.text || '');` TO lt_js.
+    APPEND `  const isDataTransfer = node => /^\s*(?:DATA\s*\(\s*)?[A-Za-z_]\w*(?:-[A-Za-z_]\w*)?\s*\)?\s*=\s*[A-Za-z_]\w*(?:-[A-Za-z_]\w*)?\s*\.\s*$/i.test(node?.text || '');` TO lt_js.
+    APPEND `  const isTechnicalValue = node => node?.kind === 'value' && /^(?:LO_|LT_|LS_STEP|RT_|RO_)/i.test(node.text || '');` TO lt_js.
+    APPEND `  // The breakpoint pair bounds every Type, Formula included. As everywhere` TO lt_js.
+    APPEND `  // else, it bounds the entry program alone: a called method keeps its whole` TO lt_js.
+    APPEND `  // frame, because its lines are not in the editor's coordinate system.` TO lt_js.
+    APPEND `  const withinBounds = node => !graph.flowBounds || !node || node.source !== graph.selectedSource` TO lt_js.
+    APPEND `    || (node.line >= graph.flowBounds.from && node.line <= graph.flowBounds.to);` TO lt_js.
+    APPEND `  const formulaInputs = nodeId => (graph.edges || []).filter(edge => edge.to === nodeId).map(edge => bseById.get(edge.from)).filter(node => node?.kind === 'value' && !isTechnicalValue(node) ` &&
+           `&& withinBounds(node));` TO lt_js.
+    APPEND `  const formulaDefinitions = (valueId, visited = new Set(), component = '') => everyDefinition(valueId, visited, component).filter(definition => keep(definition));` TO lt_js.
+    APPEND `  const everyDefinition = (valueId, visited = new Set(), component = '') => {` TO lt_js.
+    APPEND `    if (!valueId || visited.has(valueId)) return [];` TO lt_js.
+    APPEND `    const value = bseById.get(valueId);` TO lt_js.
+    APPEND `    component = value?.kind === 'value' && value.text.includes('-')` TO lt_js.
+    APPEND `      ? canonical(value.text).split('-').slice(1).join('-') : component;` TO lt_js.
+    APPEND `    const next = new Set(visited).add(valueId);` TO lt_js.
+    APPEND `    return (graph.edges || []).filter(edge => edge.to === valueId).flatMap(edge => {` TO lt_js.
+    APPEND `      const node = bseById.get(edge.from);` TO lt_js.
+    APPEND `      if (!node || !withinBounds(node)) return [];` TO lt_js.
+    APPEND `      if (node.kind === 'select' && component && /INTO\s+CORRESPONDING\s+FIELDS/i.test(node.text)) {` TO lt_js.
+    APPEND `        const projection = node.text.split(/\bFROM\b/i)[0].replace(/^SELECT\s+(?:SINGLE\s+)?/i, '');` TO lt_js.
+    APPEND `        const fields = projection.split(',').map(field => canonical(field.trim().split(/\s+AS\s+/i).at(-1)).split('~').at(-1));` TO lt_js.
+    APPEND `        if (!fields.includes('*') && !fields.includes(component)) return [];` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      if (['calculation', 'select'].includes(node.kind) && !isInvocationResult(node)) return isDataTransfer(node) ? formulaInputs(node.id).flatMap(input => formulaDefinitions(input.id, next,` &&
+           ` component)) : [node];` TO lt_js.
+    APPEND `      if (node.kind === 'calculation' && isInvocationResult(node)) return formulaDefinitions(node.id, next, component);` TO lt_js.
+    APPEND `      if (['call', 'parameter'].includes(node.kind)) return formulaInputs(node.id).flatMap(input => formulaDefinitions(input.id, next, component));` TO lt_js.
+    APPEND `      if (node.kind === 'loop') return formulaInputs(node.id).flatMap(input => formulaDefinitions(input.id, next, component));` TO lt_js.
+    APPEND `      return [];` TO lt_js.
+    APPEND `    });` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  // The conditions a definition stands under, as the analysis links them: IF, ELSEIF, ELSE, WHEN - each node's text is the` TO lt_js.
+    APPEND `  // block's statement and, for a branch, ' / ' and the branch's.` TO lt_js.
+    APPEND `  const conditionsOf = id => (graph.edges || []).filter(edge => edge.to === id && edge.label === 'execution condition')` TO lt_js.
+    APPEND `    .map(edge => bseById.get(edge.from)).filter(node => node && node.kind === 'condition').map(node => node.text);` TO lt_js.
+    APPEND `  let maxLevel = 0;` TO lt_js.
+    APPEND `  const expanded = new Set();` TO lt_js.
+    APPEND `  // Each definition of a value, with the derivation of what it reads under it. The guard is the path walked to here, not` TO lt_js.
+    APPEND `  // every value ever seen: a variable read by two branches expands under both.` TO lt_js.
+    APPEND `  const formulaSteps = (valueId, depth, parentId, edgeLabel, walked, whole = false) => {` TO lt_js.
+    APPEND `    if (!valueId || walked.has(valueId) || depth > 40) return [];` TO lt_js.
+    APPEND `    const path = new Set(walked).add(valueId);` TO lt_js.
+    APPEND `    const definitions = formulaDefinitions(valueId);` TO lt_js.
+    APPEND `    if (definitions.length && !whole) maxLevel = Math.max(maxLevel, depth + 1);` TO lt_js.
+    APPEND `    return definitions.map(definition => {` TO lt_js.
+    APPEND `      if (whole) {` TO lt_js.
+    APPEND `        const inputs = formulaInputs(definition.id);` TO lt_js.
+    APPEND `        return { id: definition.id, level: depth + 1, text: formulaLabel(definition.text, edgeLabel), raw: definition.text, location: definition.location || '', of: edgeLabel, source: defini` &&
+           `tion.source, line: definition.line, conditions: conditionsOf(definition.id), run: ran ? ran(definition) : undefined,` TO lt_js.
+    APPEND `          children: inputs.flatMap(input => formulaSteps(input.id, depth + 1, definition.id, input.text, path, true)) };` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      const known = formulaGraph.nodes.find(node => node.id === definition.id);` TO lt_js.
+    APPEND `      if (known) { if ((known.level ?? 0) > depth + 1) known.level = depth + 1; }` TO lt_js.
+    APPEND `      else {` TO lt_js.
+    APPEND `        const formulaVariables = new Set([...formulaInputs(definition.id).map(node => canonical(node.text)), ...(graph.edges || []).filter(edge => edge.from === definition.id).map(edge => bs` &&
+           `eById.get(edge.to)).filter(node => node?.kind === 'value').map(node => canonical(node.text))]);` TO lt_js.
+    APPEND `        formulaGraph.nodes.push({ ...definition, location: definition.location || definition.source, dataText: definition.text, label: formulaLabel(definition.text, edgeLabel), stack: stackO` &&
+           `fScope(definition.location), level: depth + 1, variables: [...formulaVariables] });` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      if (parentId && !formulaGraph.edges.some(edge => edge.from === parentId && edge.to === definition.id)) {` TO lt_js.
+    APPEND `        formulaGraph.edges.push({ from: parentId, to: definition.id, label: edgeLabel });` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      // A definition is derived once, where it is first met; met again it is not drawn again (the graph keeps the edge to it).` TO lt_js.
+    APPEND `      const key = [definition.source, definition.line, canonical(definition.text), formulaInputs(definition.id).map(input => canonical(input.text)).sort().join(',')].join('|');` TO lt_js.
+    APPEND `      if (expanded.has(key)) return null;` TO lt_js.
+    APPEND `      expanded.add(key);` TO lt_js.
+    APPEND `      const children = formulaInputs(definition.id).flatMap(input => [formulaSteps(input.id, depth + 1, definition.id, input.text, path)]).flat();` TO lt_js.
+    APPEND `      return { id: definition.id, level: depth + 1, text: formulaLabel(definition.text, edgeLabel), raw: definition.text, location: definition.location || '', of: edgeLabel, source: definiti` &&
+           `on.source, line: definition.line, run: ran ? ran(definition) : undefined, children };` TO lt_js.
+    APPEND `    }).filter(Boolean);` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  // A derivation has one top: the value that was asked about. Its definitions are its branches, however many of them there` TO lt_js.
+    APPEND `  // are - several tops would read as several unrelated formulas.` TO lt_js.
+    APPEND `  const id = 'formularoot', value = bseById.get(graph.root);` TO lt_js.
+    APPEND `  const source = value?.source || graph.selectedSource, line = value?.line || graph.selectedLine || 0;` TO lt_js.
+    APPEND `  const branches = formulaSteps(graph.root, 0, id, graph.selectedVariable || '', new Set());` TO lt_js.
+    APPEND `  let tree = null;` TO lt_js.
+    APPEND `  if (branches.length) {` TO lt_js.
+    APPEND `    formulaGraph.nodes.unshift({ id, location: value?.location || graph.selectedProgram || graph.selectedSource,` TO lt_js.
+    APPEND `      text: graph.selectedVariable || '?', label: graph.selectedVariable || '?', dataText: graph.selectedVariable || '?',` TO lt_js.
+    APPEND `      source, line, stack: 0, level: 0, variables: [] });` TO lt_js.
+    APPEND `    tree = { id, level: 0, text: graph.selectedVariable || '?', location: '', of: '', source, line, children: branches };` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  // The whole derivation, with no definition left out for having been met before: the one formula it comes to.` TO lt_js.
+    APPEND `  let expression = null;` TO lt_js.
+    APPEND `  if (tree) {` TO lt_js.
+    APPEND `    const whole = { id, text: tree.text, of: '', location: '', children: formulaSteps(graph.root, 0, id, graph.selectedVariable || '', new Set(), true) };` TO lt_js.
+    APPEND `    if (graph.pipeline && Array.isArray(graph.pipeline.steps)) { sequence(whole, graph.pipeline.steps); }` TO lt_js.
+    APPEND `    expression = oneFormula(whole);` TO lt_js.
+    APPEND `    if (expression) { expression.optimized = oneFormula(whole, false); }` TO lt_js.
+    APPEND `    if (process.env.DUMP) { const d = (n, k) => { console.log(" ".repeat(k * 2) + n.of + " <= " + String(n.location).split("->")[0] + " | " + String(n.text).slice(0, 60)); n.children.forEach` &&
+           `(c => d(c, k + 1)); }; d(whole, 0); }` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  // The steps of a loaded pipeline put the definitions that the loop over it makes into the order they run in.` TO lt_js.
+    APPEND `  if (tree && graph.pipeline && Array.isArray(graph.pipeline.steps)) {` TO lt_js.
+    APPEND `    const skipped = sequence(tree, graph.pipeline.steps);` TO lt_js.
+    APPEND `    const depths = new Map(), edges = [];` TO lt_js.
+    APPEND `    const walk = (node, depth) => {` TO lt_js.
+    APPEND `      node.level = depth; if (!depths.has(node.id) || depths.get(node.id) > depth) { depths.set(node.id, depth); }` TO lt_js.
+    APPEND `      node.children.forEach(child => { edges.push({ from: node.id, to: child.id, label: child.of }); walk(child, depth + 1); });` TO lt_js.
+    APPEND `    };` TO lt_js.
+    APPEND `    walk(tree, 0);` TO lt_js.
+    APPEND `    formulaGraph.nodes = formulaGraph.nodes.filter(node => depths.has(node.id)).map(node => ({ ...node, level: depths.get(node.id) }));` TO lt_js.
+    APPEND `    formulaGraph.edges = edges;` TO lt_js.
+    APPEND `    maxLevel = Math.max(0, ...depths.values());` TO lt_js.
+    APPEND `    return { nodes: formulaGraph.nodes, edges: formulaGraph.edges, maxLevel, tree, expression, skipped, pipeline: graph.pipeline.scenario || '', byRun: !!graph.pipeline.byRun };` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return { nodes: formulaGraph.nodes, edges: formulaGraph.edges, maxLevel, tree, expression, skipped: [], pipeline: '' };` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `/* Definitions of one value that are the same step of different classes (every modifier's APPLY) are run by a loop over data:` TO lt_js.
+    APPEND `   their order is the pipeline's. In that order each reads what the one before left, so it stands under the one after it,` TO lt_js.
+    APPEND `   and the definitions made before the loop stand under the first. A class that is not in the pipeline is not run; it is` TO lt_js.
+    APPEND `   removed and named. Returns the names removed. */` TO lt_js.
+    APPEND `function sequence(tree, steps) {` TO lt_js.
+    APPEND `  const upper = value => String(value || '').toUpperCase();` TO lt_js.
+    APPEND `  const canonical = value => upper(value).split(' ').join('');` TO lt_js.
+    APPEND `  const order = new Map(steps.map(step => [upper(step.modifier_class), Number(step.step_no)]));` TO lt_js.
+    APPEND `  const classOf = node => upper(node.location).split('->')[0], methodOf = node => upper(node.location).split('->')[1] || '';` TO lt_js.
+    APPEND `  const skipped = [];` TO lt_js.
+    APPEND `  const visit = node => {` TO lt_js.
+    APPEND `    const groups = new Map();` TO lt_js.
+    APPEND `    node.children.forEach(child => { if (!groups.has(child.of)) groups.set(child.of, []); groups.get(child.of).push(child); });` TO lt_js.
+    APPEND `    for (const members of groups.values()) {` TO lt_js.
+    APPEND `      if (members.length < 2) { continue; }` TO lt_js.
+    APPEND `      const methods = new Set(members.filter(member => order.has(classOf(member))).map(methodOf));` TO lt_js.
+    APPEND `      if (!methods.size) { continue; }` TO lt_js.
+    APPEND `      const stepped = members.filter(member => methods.has(methodOf(member)));` TO lt_js.
+    APPEND `      const run = stepped.filter(member => order.has(classOf(member))).sort((a, b) => order.get(classOf(a)) - order.get(classOf(b)));` TO lt_js.
+    APPEND `      skipped.push(...stepped.filter(member => !order.has(classOf(member))).map(classOf));` TO lt_js.
+    APPEND `      let before = members.filter(member => !stepped.includes(member));` TO lt_js.
+    APPEND `      // What a step reads of the value it updates is what the step before left: the model's own reading of it (a definition` TO lt_js.
+    APPEND `      // from outside the loop, found by a name) gives way to that.` TO lt_js.
+    APPEND `      for (const member of run) {` TO lt_js.
+    APPEND `        before.forEach(previous => { previous.previous = true; });` TO lt_js.
+    APPEND `        member.children = member.children.filter(child => !(child.of && canonical(child.of) === canonical(member.of))).concat(before);` TO lt_js.
+    APPEND `        before = [member];` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `      const at = node.children.indexOf(members[0]);` TO lt_js.
+    APPEND `      node.children = node.children.filter(child => !members.includes(child));` TO lt_js.
+    APPEND `      node.children.splice(at, 0, ...before);` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    node.children.forEach(visit);` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  visit(tree);` TO lt_js.
+    APPEND `  return skipped;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `/* The derivation as one expression, by substitution alone: each definition ``x = expression`` stands in place of x wherever` TO lt_js.
+    APPEND `   its parent reads it, in brackets; no algebra is done. What is not an assignment (a SELECT, a call) stays a named value` TO lt_js.
+    APPEND `   and is listed under the formula as ``where``. Several definitions of one value are given as {a | b}. */` TO lt_js.
+    APPEND `/* A condition as a formula reads it, from the analysis's text of it: 'IF a > 1.' is a > 1, 'IF a > 1. / ELSE.' is` TO lt_js.
+    APPEND `   NOT (a > 1), 'IF a. / ELSEIF b.' is b, 'CASE x. / WHEN 1.' is x = 1. The words come from the tokens, not the text. */` TO lt_js.
+    APPEND `function conditionText(raw) {` TO lt_js.
+    APPEND `  const { tokenize } = require('./value-origin-tokens');` TO lt_js.
+    APPEND `  const [statement, branch] = String(raw || '').split(' / ');` TO lt_js.
+    APPEND `  const rest = text => {` TO lt_js.
+    APPEND `    const tokens = tokenize(text).filter(token => token.value !== '.');` TO lt_js.
+    APPEND `    return tokens.length > 1 ? text.slice(tokens[1].offset, tokens[tokens.length - 1].endOffset) : '';` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const first = text => String((tokenize(text || '')[0] || {}).value || '').toUpperCase();` TO lt_js.
+    APPEND `  if (!branch) { return rest(statement); }` TO lt_js.
+    APPEND `  if (first(branch) === 'ELSE') { return 'NOT (' + rest(statement) + ')'; }` TO lt_js.
+    APPEND `  if (first(branch) === 'WHEN' && first(statement) === 'CASE') { return rest(statement) + ' = ' + rest(branch); }` TO lt_js.
+    APPEND `  return rest(branch);` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `/* inline false gives the same derivation optimized: no value is written out in place of its name. The formula reads its` TO lt_js.
+    APPEND `   values by their names, numbered where a name holds several (amount₁, amount₂), and every step is listed once, with` TO lt_js.
+    APPEND `   what it reads - as the record's Optimized reading does. */` TO lt_js.
+    APPEND `function oneFormula(tree, inline = true) {` TO lt_js.
+    APPEND `  // A node holds its statement as text: abaplint parses it, so assignment and its calls read the parse, not the text.` TO lt_js.
+    APPEND `  const { parsedTokens } = require('./value-origin-linter');` TO lt_js.
+    APPEND `  const { assignment, variablePaths } = require('./value-origin-model');` TO lt_js.
+    APPEND `  const canonical = value => String(value || '').toUpperCase().split(' ').join('');` TO lt_js.
+    APPEND `  const where = new Map(), steps = [], named = new Map(), counts = new Map();` TO lt_js.
+    APPEND `  // A value that comes from a table is named by what it is; where two different ones share a name, by the class too.` TO lt_js.
+    APPEND `  const origins = new Map();` TO lt_js.
+    APPEND `  const shortName = of => String(of).split('-').pop();` TO lt_js.
+    APPEND `  const collect = node => {` TO lt_js.
+    APPEND `    const all = parsedTokens(node.raw || ''), a = assignment(all.length && all[all.length - 1].value === '.' ? all.slice(0, -1) : all);` TO lt_js.
+    APPEND `    if (!a || !a.expression.length) { const set = origins.get(shortName(node.of)) || new Set(); set.add(node.source + ':' + node.line); origins.set(shortName(node.of), set); }` TO lt_js.
+    APPEND `    node.children.forEach(collect);` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  collect(tree);` TO lt_js.
+    APPEND `  // Written by the name of the value itself (WEIGHT_KG, not CS_CONTEXT-WEIGHT_KG); its class and its statement are one click away.` TO lt_js.
+    APPEND `  // Two different values of one name are told apart by their class.` TO lt_js.
+    APPEND `  const label = node => (origins.get(shortName(node.of)).size > 1 ? shortName(node.of) + '[' + (String(node.location).split('->')[0] || 'program') + ']' : shortName(node.of));` TO lt_js.
+    APPEND `  const plain = text => text.split(/\s+/).join(' ').trim();` TO lt_js.
+    APPEND `  const inBrackets = text => (text.includes(' ') ? '(' + text + ')' : text);` TO lt_js.
+    APPEND `  const subscript = number => String(number).split('').map(digit => '₀₁₂₃₄₅₆₇₈₉'[Number(digit)]).join('');` TO lt_js.
+    APPEND `  // A value that every statement of a step reads is computed once, under a name of its own - substituted in place it would` TO lt_js.
+    APPEND `  // be written out again at each reading, and the formula would grow with every step.` TO lt_js.
+    APPEND `  const step = (node, context) => {` TO lt_js.
+    APPEND `    if (named.has(node)) { return named.get(node); }` TO lt_js.
+    APPEND `    const all = parsedTokens(node.raw), a = assignment(all.length && all[all.length - 1].value === '.' ? all.slice(0, -1) : all);` TO lt_js.
+    APPEND `    // A value read from a table is already a name of its own, listed under where.` TO lt_js.
+    APPEND `    if (!inline && (!a || !a.expression.length)) { return body(node, context); }` TO lt_js.
+    APPEND `    const text = body(node, context), existing = steps.find(item => item.text === text && item.variable === (a ? canonical(a.name) : node.of));` TO lt_js.
+    APPEND `    if (existing) { named.set(node, existing.name); return existing.name; }` TO lt_js.
+    APPEND `    const key = a ? canonical(a.name) : node.of, number = (counts.get(key) || 0) + 1;` TO lt_js.
+    APPEND `    counts.set(key, number);` TO lt_js.
+    APPEND `    const name = (a ? a.name : node.of) + subscript(number);` TO lt_js.
+    APPEND `    steps.push({ name, text, variable: key, id: node.id, source: node.source, line: node.line, location: node.location, full: node.of });` TO lt_js.
+    APPEND `    named.set(node, name);` TO lt_js.
+    APPEND `    return name;` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const define = (definitions, name, context, asStep = false) => {` TO lt_js.
+    APPEND `    if (!definitions.length) { return name; }` TO lt_js.
+    APPEND `    // Alternatives say when each holds: the one under a condition ``when`` it, the one it overrides ``otherwise``.` TO lt_js.
+    APPEND `    const guarded = definitions.length > 1 && definitions.some(definition => (definition.conditions || []).length);` TO lt_js.
+    APPEND `    const parts = [...new Set(definitions.map(definition => {` TO lt_js.
+    APPEND `      const value = asStep ? step(definition, context) : body(definition, context);` TO lt_js.
+    APPEND `      if (!guarded) { return value; }` TO lt_js.
+    APPEND `      const when = (definition.conditions || []).map(conditionText).filter(Boolean);` TO lt_js.
+    APPEND `      return value + (when.length ? ' when ' + when.join(' AND ') : ' otherwise');` TO lt_js.
+    APPEND `    }))];` TO lt_js.
+    APPEND `    return parts.length === 1 ? parts[0] : '{' + parts.join(' | ') + '}';` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  function body(node, context) {` TO lt_js.
+    APPEND `    const all = parsedTokens(node.raw), ts = all.length && all[all.length - 1].value === '.' ? all.slice(0, -1) : all;` TO lt_js.
+    APPEND `    const a = assignment(ts);` TO lt_js.
+    APPEND `    if (!a || !a.expression.length) { const name = label(node); where.set(name, { text: selectOf(node.raw, node.of) || node.text, select: /^SELECT\b/i.test(node.raw || "") ? node.raw : undef` &&
+           `ined, id: node.id, source: node.source, line: node.line, location: node.location, full: node.of }); return name; }` TO lt_js.
+    APPEND `    // A step that has the value before it as a child: its own statements all read that, wherever they stand under it.` TO lt_js.
+    APPEND `    const previous = node.children.filter(child => child.previous);` TO lt_js.
+    APPEND `    if (previous.length) { context = { name: canonical(a.name), kids: previous }; }` TO lt_js.
+    APPEND `    const text = node.raw, first = a.expression[0].offset, last = a.expression[a.expression.length - 1].endOffset;` TO lt_js.
+    APPEND `    const edits = conversions(a.expression).map(index => ({ from: a.expression[index].offset, to: a.expression[index].endOffset, rep: '' }));` TO lt_js.
+    APPEND `    for (const path of variablePaths(a.expression)) {` TO lt_js.
+    APPEND `      const reads = canonical(path.name), reading = context && reads === context.name;` TO lt_js.
+    APPEND `      const kids = reading ? context.kids : node.children.filter(child => canonical(child.of) === reads && !child.previous);` TO lt_js.
+    APPEND `      if (!kids.length) { continue; }` TO lt_js.
+    APPEND `      edits.push({ from: a.expression[path.from].offset, to: a.expression[path.to - 1].endOffset, rep: inBrackets(define(kids, path.name, context, reading || !inline)) });` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    edits.sort((x, y) => x.from - y.from);` TO lt_js.
+    APPEND `    let out = '', at = first;` TO lt_js.
+    APPEND `    for (const edit of edits) { out += text.slice(at, edit.from) + edit.rep; at = edit.to; }` TO lt_js.
+    APPEND `    out += text.slice(at, last);` TO lt_js.
+    APPEND `    if (a.compound) {` TO lt_js.
+    APPEND `      const operator = ts.find(token => ['+=', '-=', '*=', '/='].includes(token.value)).value[0];` TO lt_js.
+    APPEND `      const reading = context && canonical(a.name) === context.name;` TO lt_js.
+    APPEND `      const before = define(reading ? context.kids : node.children.filter(child => canonical(child.of) === canonical(a.name)), a.name, context, reading || !inline);` TO lt_js.
+    APPEND `      out = inBrackets(before) + ' ' + operator + ' (' + plain(out) + ')';` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return plain(out);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  if (!tree.children.length) { return null; }` TO lt_js.
+    APPEND `  const top = { name: '', text: define(tree.children, tree.text, null, true) };` TO lt_js.
+    APPEND `  const items = steps.map(item => inline ? { name: item.name, text: item.text } : { ...item });` TO lt_js.
+    APPEND `  const isDigit = character => character >= '₀' && character <= '₉';` TO lt_js.
+    APPEND `  const positions = (text, name) => { const found = []; for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) { if (!isDigit(text[at + name.length] || '')) { found.push` &&
+           `(at); } } return found; };` TO lt_js.
+    APPEND `  // A step that adds or takes off a share of the value before it is that value times one plus or minus the share: it then` TO lt_js.
+    APPEND `  // reads the value before it once.` TO lt_js.
+    APPEND `  for (const item of items) {` TO lt_js.
+    APPEND `    for (const before of items) {` TO lt_js.
+    APPEND `      for (const sign of ['+', '-']) {` TO lt_js.
+    APPEND `        const head = before.name + ' ' + sign + ' (' + before.name + ' * ';` TO lt_js.
+    APPEND `        if (item.text.startsWith(head) && item.text.endsWith(')')) { item.text = before.name + ' * (1 ' + sign + ' ' + item.text.slice(head.length, -1) + ')'; }` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  // What is read once is written where it is read; what is read more than once stays a step.` TO lt_js.
+    APPEND `  for (let again = inline; again;) {` TO lt_js.
+    APPEND `    again = false;` TO lt_js.
+    APPEND `    for (let i = items.length - 1; i >= 0 && !again; i--) {` TO lt_js.
+    APPEND `      const it = items[i], holders = [top, ...items.filter(other => other !== it)].filter(holder => positions(holder.text, it.name).length);` TO lt_js.
+    APPEND `      const total = holders.reduce((sum, holder) => sum + positions(holder.text, it.name).length, 0);` TO lt_js.
+    APPEND `      if (total !== 1) { continue; }` TO lt_js.
+    APPEND `      const holder = holders[0], at = positions(holder.text, it.name)[0];` TO lt_js.
+    APPEND `      holder.text = holder.text.slice(0, at) + (holder === top && top.text === it.name ? it.text : inBrackets(it.text)) + holder.text.slice(at + it.name.length);` TO lt_js.
+    APPEND `      items.splice(i, 1); again = true;` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return { text: tree.text + ' = ' + top.text, steps: items, where: [...where].map(([name, found]) => ({ name, ...found })) };` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `/* The SELECT that reads a value, reduced to what concerns it: the field the value is, the table, and the conditions - not` TO lt_js.
+    APPEND `   the other fields it happens to fetch with it. Null where the statement is not a SELECT, or does not name the field. */` TO lt_js.
+    APPEND `function selectOf(raw, of) {` TO lt_js.
+    APPEND `  const { tokenize } = require('./value-origin-tokens');` TO lt_js.
+    APPEND `  const tokens = tokenize(raw || ''), upper = value => String(value).toUpperCase();` TO lt_js.
+    APPEND `  if (!tokens.length || upper(tokens[0].value) !== 'SELECT' && !(tokens[0].value === '@' && upper(tokens[1] && tokens[1].value) === 'SELECT')) {` TO lt_js.
+    APPEND `    const at = tokens.findIndex(token => upper(token.value) === 'SELECT');` TO lt_js.
+    APPEND `    if (at < 0) { return null; }` TO lt_js.
+    APPEND `    tokens.splice(0, at);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  const from = tokens.findIndex(token => upper(token.value) === 'FROM');` TO lt_js.
+    APPEND `  if (from < 0) { return null; }` TO lt_js.
+    APPEND `  let start = 1;` TO lt_js.
+    APPEND `  while (['SINGLE', 'DISTINCT'].includes(upper(tokens[start] && tokens[start].value))) { start++; }` TO lt_js.
+    APPEND `  // The fields: separated by commas outside brackets; a field is known by its alias, else by its last name.` TO lt_js.
+    APPEND `  const fields = []; let current = [], depth = 0;` TO lt_js.
+    APPEND `  for (const token of tokens.slice(start, from)) {` TO lt_js.
+    APPEND `    if (token.value === '(') depth++; if (token.value === ')') depth--;` TO lt_js.
+    APPEND `    if (token.value === ',' && !depth) { fields.push(current); current = []; } else { current.push(token); }` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  if (current.length) { fields.push(current); }` TO lt_js.
+    APPEND `  const nameOf = field => { const words = field.filter(token => token.kind === 'word'); return upper(words.length ? words[words.length - 1].value : ''); };` TO lt_js.
+    APPEND `  const want = upper(String(of).split('-').pop());` TO lt_js.
+    APPEND `  // One field fetched is the value, whatever it is called here.` TO lt_js.
+    APPEND `  const field = fields.find(item => nameOf(item) === want) || (fields.length === 1 ? fields[0] : null);` TO lt_js.
+    APPEND `  if (!field) { return null; }` TO lt_js.
+    APPEND `  const stops = ['WHERE', 'INTO', 'ORDER', 'GROUP', 'HAVING', 'UP', 'FOR'];` TO lt_js.
+    APPEND `  let end = tokens.findIndex((token, index) => index > from && stops.includes(upper(token.value)));` TO lt_js.
+    APPEND `  const table = tokens.slice(from + 1, end < 0 ? tokens.length : end).filter(token => token.value !== '.');` TO lt_js.
+    APPEND `  const whereAt = tokens.findIndex((token, index) => index > from && upper(token.value) === 'WHERE');` TO lt_js.
+    APPEND `  let condition = [];` TO lt_js.
+    APPEND `  if (whereAt >= 0) {` TO lt_js.
+    APPEND `    const after = tokens.findIndex((token, index) => index > whereAt && ['INTO', 'ORDER', 'GROUP', 'HAVING', 'UP', 'FOR'].includes(upper(token.value)));` TO lt_js.
+    APPEND `    condition = tokens.slice(whereAt + 1, after < 0 ? tokens.length : after).filter(token => token.value !== '.');` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  const written = list => (list.length ? raw.slice(list[0].offset, list[list.length - 1].endOffset).split(/\s+/).join(' ') : '');` TO lt_js.
+    APPEND `  return 'SELECT ' + written(field) + ' FROM ' + written(table) + (condition.length ? ' WHERE ' + written(condition) : '') + '.';` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `module.exports = { selectOf, formula, scopeStacks, sequence, oneFormula };` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `return module.exports;})({exports:{}});` TO lt_js.
+    APPEND `modules['./html-escape']=(function(module){` TO lt_js.
+    APPEND `"use strict";` TO lt_js.
+    APPEND `// Text put into a page - an element's content or a quoted attribute - as text: & < > and " are written as entities,` TO lt_js.
+    APPEND `// and nothing (null or undefined) as nothing. The pages built in VS Code and those built in the analysis worker for` TO lt_js.
+    APPEND `// Eclipse (vertex-frontend.js, Value origin) use this one.` TO lt_js.
+    APPEND `const escapeHtml = value => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `module.exports = { escapeHtml };` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `return module.exports;})({exports:{}});` TO lt_js.
+    APPEND `modules['./value-origin-formula-html']=(function(module){` TO lt_js.
+    APPEND `"use strict";` TO lt_js.
+    APPEND `/* The Formula pane of the analysis as HTML, and the symbolic writing of an expression it uses: one drawing for Value origin` TO lt_js.
+    APPEND `   and for the debugger's flow path. ``sourceOf(node)`` names the source a </> button opens - the analysis's own source id` TO lt_js.
+    APPEND `   in Value origin, the debugger's "origin:<source>|<routine>" marker there. */` TO lt_js.
+    APPEND `const { escapeHtml: escape } = require('./html-escape');` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `function symbolic(graph) {` TO lt_js.
+    APPEND `  const bseById = new Map((graph.nodes || []).map(node => [node.id, node])), dataDefinitions = new Map();` TO lt_js.
+    APPEND `  const canonical = value => String(value || '').toUpperCase().replace(/\s+/g, '');` TO lt_js.
+    APPEND `  for (const edge of graph.edges || []) {` TO lt_js.
+    APPEND `    const value = bseById.get(edge.to), definition = bseById.get(edge.from);` TO lt_js.
+    APPEND `    if (value?.kind !== 'value' || !definition || !['calculation', 'parameter', 'call'].includes(definition.kind)) continue;` TO lt_js.
+    APPEND `    if (!dataDefinitions.has(canonical(value.text))) dataDefinitions.set(canonical(value.text), { definition, valueId: value.id });` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  const stripData = value => String(value || '').replace(/\bDATA\s*\(\s*([^()]+?)\s*\)/ig, '$1');` TO lt_js.
+    APPEND `  const dataNames = step => {` TO lt_js.
+    APPEND `    const text = stripData(step.text || step.caller), assigned = text.match(/\b([A-Za-z_]\w*(?:-[A-Za-z_]\w*)?)\s*=/i);` TO lt_js.
+    APPEND `    const calculated = new Set((step.calculated || []).map(canonical));` TO lt_js.
+    APPEND `    if (assigned) calculated.add(canonical(assigned[1]));` TO lt_js.
+    APPEND `    const composed = new Set((step.composed || []).map(canonical));` TO lt_js.
+    APPEND `    const right = assigned ? text.slice(text.indexOf('=') + 1) : text;` TO lt_js.
+    APPEND `    for (const name of right.match(/\b[a-z][a-z0-9_]*(?:-[a-z][a-z0-9_]*)?\b/ig) || []) {` TO lt_js.
+    APPEND `      if (!['new', 'value', 'conv', 'cond', 'when', 'then', 'else', 'true', 'false', 'abap_true', 'abap_false'].includes(name.toLowerCase())) composed.add(canonical(name));` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return { calculated, composed };` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const dataText = step => stripData(step.text || step.caller);` TO lt_js.
+    APPEND `  const syntaxCode = value => {` TO lt_js.
+    APPEND `    const text = String(value || ''), token = /'(?:''|[^'])*'|\b(?:DATA|NEW|VALUE|CONV|WHEN|THEN|ELSE|IF|ENDIF|SELECT|FROM|INTO|CORRESPONDING|FIELDS|OF|TABLE|ORDER|BY|CHANGING|EXPORTING|IMPO` &&
+           `RTING|RETURNING)\b|\b\d+(?:\.\d+)?\b/ig;` TO lt_js.
+    APPEND `    let output = '', offset = 0, match;` TO lt_js.
+    APPEND `    while ((match = token.exec(text))) {` TO lt_js.
+    APPEND `      output += escape(text.slice(offset, match.index));` TO lt_js.
+    APPEND `      const value = match[0], kind = value.startsWith("'") ? 'string' : /^\d/.test(value) ? 'number' : 'keyword';` TO lt_js.
+    APPEND `      output += ``<span class="syntax-${kind}">${escape(value)}</span>``; offset = match.index + value.length;` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return output + escape(text.slice(offset));` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const symbolicExpression = (step, removeData = false) => {` TO lt_js.
+    APPEND `    const text = removeData ? dataText(step) : String(step.text || step.caller), names = dataNames(step), token = /'(?:''|[^'])*'|\b[a-z][a-z0-9_]*(?:-[a-z][a-z0-9_]*)*\b/ig;` TO lt_js.
+    APPEND `    let output = '', offset = 0, match;` TO lt_js.
+    APPEND `    while ((match = token.exec(text))) {` TO lt_js.
+    APPEND `      output += syntaxCode(text.slice(offset, match.index));` TO lt_js.
+    APPEND `      const name = match[0], key = canonical(name), definition = dataDefinitions.get(key)?.definition;` TO lt_js.
+    APPEND `      if (name.startsWith("'")) output += syntaxCode(name);` TO lt_js.
+    APPEND `      else if (step.derivation && match.index === 0 && /^\s*(?:=|←|<[-])/.test(text.slice(token.lastIndex))) {` TO lt_js.
+    APPEND `        output += ``<span class="data-calculated" data-derived-name="${escape(key)}" data-derived-result>${escape(name)}</span>``;` TO lt_js.
+    APPEND `      } else if (step.derivation && !/\s\u2190\s/.test(text)) {` TO lt_js.
+    APPEND `        const color = step.colors?.get(key);` TO lt_js.
+    APPEND `        output += ``<span class="data-composed"${color ? `` style="color:var(--vscode-charts-${color},currentColor)"`` : ''} data-derived-name="${escape(key)}">${escape(name)}</span>``;` TO lt_js.
+    APPEND `      } else if (step.colors?.has(key)) output += ``<span style="color:var(--vscode-charts-${step.colors.get(key)},currentColor)">${escape(name)}</span>``;` TO lt_js.
+    APPEND `      else if (names.calculated.has(key)) output += ``<span class="data-calculated">${escape(name)}</span>``;` TO lt_js.
+    APPEND `      else if (names.composed.has(key)) output += definition ? ``<button class="data-composed" title="Open the definition of ${escape(name)}" data-node="${escape(definition.id)}" data-source` &&
+           `="${escape(definition.source)}" data-line="${definition.line}">${escape(name)}</button>`` : ``<span class="data-composed">${escape(name)}</span>``;` TO lt_js.
+    APPEND `      else output += syntaxCode(name);` TO lt_js.
+    APPEND `      offset = match.index + name.length;` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return output + syntaxCode(text.slice(offset));` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const dataFormula = step => symbolicExpression(step, true);` TO lt_js.
+    APPEND `  const codeFormula = step => symbolicExpression(step, true);` TO lt_js.
+    APPEND `  return { bseById, canonical, stripData, dataNames, dataText, syntaxCode, symbolicExpression, dataFormula, codeFormula };` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `function selectPreview(text, node) {` TO lt_js.
+    APPEND `  if (!/^\s*SELECT\b/i.test(text || '')) return '';` TO lt_js.
+    APPEND `  return ``<div class="formula-select-preview" hidden data-select-preview="${escape(text)}" data-source="${escape(node.source)}" data-location="${escape(node.location)}" data-line="${node.li` &&
+           `ne}"${Number.isInteger(node.stop) ? `` data-stop="${node.stop}"`` : ''}></div>``;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `function formulaPane(graph, derivation, sourceOf = node => node.source) {` TO lt_js.
+    APPEND `  const { dataFormula } = symbolic(graph);` TO lt_js.
+    APPEND `  const colors = new Map(), palette = ['blue', 'orange', 'green', 'purple', 'yellow', 'red'];` TO lt_js.
+    APPEND `  const register = node => {` TO lt_js.
+    APPEND `    const key = String(node.of || '').toUpperCase();` TO lt_js.
+    APPEND `    if (key && !colors.has(key)) colors.set(key, palette[colors.size % palette.length]);` TO lt_js.
+    APPEND `    node.children.forEach(register);` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  if (derivation.tree) register(derivation.tree);` TO lt_js.
+    APPEND `  const formulaHtml = (node, root = false) => {` TO lt_js.
+    APPEND `    const children = node.children.map(child => formulaHtml(child)).join('');` TO lt_js.
+    APPEND `    // The formula itself is the link to its statement; no separate </> beside it.` TO lt_js.
+    APPEND `    const text = root ? ``<span data-full="${escape(node.text)}">${escape(node.text)}</span>`` : dataFormula({ text: node.text, calculated: [], composed: [], colors, derivation: node });` TO lt_js.
+    APPEND `    // A recorded run marks what it made of each definition: ran, not run, a SELECT that found nothing.` TO lt_js.
+    APPEND `    const run = node.run ? node.run.state : '', said = run === 'not-run' ? ' - not run in this run' : run === 'empty' ? ' - SELECT found nothing (sy-subrc ' + node.run.subrc + ')' : run === ` &&
+           `'ran' ? ' - ran' : '';` TO lt_js.
+    APPEND `    const caption = ``<button class="data-composed${run ? ' vx-' + run : ''}" title="${root ? 'Open the selected value in source' : 'Open this formula in source'}${escape(said)}; Ctrl+Click ` &&
+           `opens beside" data-node="${escape(node.id)}" data-source="${escape(sourceOf(node))}" data-line="${node.line}"><span class="formula-expression" data-derived-location="${escape(node.location)}` &&
+           `" data-derived-line="${node.line}">${text}</span></button>``;` TO lt_js.
+    APPEND `    const preview = selectPreview(node.raw, node);` TO lt_js.
+    APPEND `    return children ? ``<details class="formula-node" data-formula-node="${escape(node.id)}" data-level="${node.level}"${root ? ' open' : ''}><summary>${caption}</summary>${preview}<div clas` &&
+           `s="formula-children">${children}</div></details>`` : ``<div class="formula-leaf" data-formula-node="${escape(node.id)}" data-level="${node.level}">${caption}${preview}</div>``;` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  // What the loaded pipeline took out is said above the tree, never left out without a word.` TO lt_js.
+    APPEND `  const pipelineNote = derivation.byRun || derivation.pipeline !== '' || derivation.skipped.length` TO lt_js.
+    APPEND `    ? ``<p class="edge">${derivation.byRun ? 'In the order the run executed them' : 'Ordered by the loaded pipeline'}${derivation.pipeline ? ' of scenario ' + escape(derivation.pipeline) : '` &&
+           `'}${derivation.skipped.length ? '; not in it, so not run: ' + escape([...new Set(derivation.skipped)].join(', ')) : ''}.</p>`` : '';` TO lt_js.
+    APPEND `  const formulaView = derivation.tree ? pipelineNote + formulaHtml(derivation.tree, true) : '<p class="edge">No symbolic formula was resolved for this value.</p>';` TO lt_js.
+    APPEND `  return '<p class="edge">Formula derivation — click a branch to expand its input formulas</p>' + formulaView;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `// Keep the full symbolic expression intact, but give every alternative and nested group its own line.` TO lt_js.
+    APPEND `function layoutAlternatives(text) {` TO lt_js.
+    APPEND `  let out = '', depth = 0, quoted = false;` TO lt_js.
+    APPEND `  const indent = () => '  '.repeat(depth);` TO lt_js.
+    APPEND `  for (let i = 0; i < text.length; i++) {` TO lt_js.
+    APPEND `    const char = text[i];` TO lt_js.
+    APPEND `    if (char === "'") {` TO lt_js.
+    APPEND `      out += char;` TO lt_js.
+    APPEND `      if (quoted && text[i + 1] === "'") out += text[++i];` TO lt_js.
+    APPEND `      else quoted = !quoted;` TO lt_js.
+    APPEND `    } else if (!quoted && char === '{') {` TO lt_js.
+    APPEND `      depth++; out += '{\n' + indent();` TO lt_js.
+    APPEND `    } else if (!quoted && char === '}' && depth) {` TO lt_js.
+    APPEND `      depth--; out = out.trimEnd() + '\n' + indent() + '}';` TO lt_js.
+    APPEND `    } else if (!quoted && depth && text.startsWith(' | ', i)) {` TO lt_js.
+    APPEND `      out = out.trimEnd() + '\n' + indent() + '| ';` TO lt_js.
+    APPEND `      i += 2;` TO lt_js.
+    APPEND `    } else out += char;` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return out;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `// The derivation as the one expression it comes to (see oneFormula): the steps in the order they run, then where its` TO lt_js.
+    APPEND `// named values come from.` TO lt_js.
+    APPEND `function sourceRows(items, link) {` TO lt_js.
+    APPEND `  const groups = new Map();` TO lt_js.
+    APPEND `  for (const item of items) {` TO lt_js.
+    APPEND `    const key = item.select ? JSON.stringify([item.source, item.line, item.select]) : item;` TO lt_js.
+    APPEND `    if (!groups.has(key)) groups.set(key, []);` TO lt_js.
+    APPEND `    groups.get(key).push(item);` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  return [...groups.values()].map(group => {` TO lt_js.
+    APPEND `    const item = group[0];` TO lt_js.
+    APPEND `    const table = item.select && /\bFROM\s+([\w/]+)/i.exec(item.select);` TO lt_js.
+    APPEND `    const caption = item.select ? 'SELECT' + (table ? ' · ' + table[1] : '') : item.text;` TO lt_js.
+    APPEND `    const title = item.select ? ' title="' + escape(item.select) + '"' : '';` TO lt_js.
+    APPEND `    const names = group.map(link).join(', ');` TO lt_js.
+    APPEND `    return ``<li><code>${names}</code> &larr; <code${title}>${escape(caption)}</code> <span class="edge">${escape(String(item.location).split('->')[0])}</span>${selectPreview(item.select,ite` &&
+           `m)}</li>``;` TO lt_js.
+    APPEND `  }).join('');` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `function expressionPane(derivation, sourceOf = node => node.source) {` TO lt_js.
+    APPEND `  const expression = derivation.expression;` TO lt_js.
+    APPEND `  if (!expression) { return '<p class="edge">No symbolic formula was resolved for this value.</p>'; }` TO lt_js.
+    APPEND `  const note = derivation.byRun || derivation.pipeline !== '' || derivation.skipped.length` TO lt_js.
+    APPEND `    ? ``<p class="edge">${derivation.byRun ? 'In the order the run executed them' : 'Ordered by the loaded pipeline'}${derivation.pipeline ? ' of scenario ' + escape(derivation.pipeline) : '` &&
+           `'}${derivation.skipped.length ? '; not in it, so not run: ' + escape([...new Set(derivation.skipped)].join(', ')) : ''}.</p>`` : '';` TO lt_js.
+    APPEND `  // A value that comes from a table is a link to the statement that reads it; its class shows when the pointer rests on it.` TO lt_js.
+    APPEND `  const known = new Map(expression.where.map(item => [item.name, item]));` TO lt_js.
+    APPEND `  const names = [...known.keys()].sort((a, b) => b.length - a.length);` TO lt_js.
+    APPEND `  const isName = character => /[A-Za-z0-9_\-\[\]\/]/.test(character || '');` TO lt_js.
+    APPEND `  const link = item => ``<button class="data-composed" title="${escape(item.full)} · ${escape(String(item.location).split('->')[0])} · ${escape(item.select || item.text)}" data-node="${escap` &&
+           `e(item.id)}" data-source="${escape(sourceOf(item))}" data-line="${item.line}" ${item.select ? ``data-preview-field="${escape(/^SELECT\s+(?:[\w/]+~)?([\w/]+)\s+FROM\b/i.exec(item.text)?.[1] |` &&
+           `| String(item.full).split("-").pop())}"`` : ""} data-full="${escape(item.full)}" data-location="${escape(item.location)}">${escape(item.name)}</button>``;` TO lt_js.
+    APPEND `  const write = text => {` TO lt_js.
+    APPEND `    let out = '', at = 0;` TO lt_js.
+    APPEND `    while (at < text.length) {` TO lt_js.
+    APPEND `      const name = isName(text[at - 1]) ? null : names.find(candidate => text.startsWith(candidate, at) && !isName(text[at + candidate.length]));` TO lt_js.
+    APPEND `      if (name) { out += link(known.get(name)); at += name.length; } else { out += escape(text[at]); at++; }` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return out;` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const steps = expression.steps.slice().reverse().map(step => ``<li><code>${escape(step.name)} = ${write(step.text)}</code></li>``).join('');` TO lt_js.
+    APPEND `  const where = sourceRows(expression.where, link);` TO lt_js.
+    APPEND `  const whole = ``<p class="edge">Expression - the derivation written out, nothing simplified</p>${note}<p><code>${write(layoutAlternatives(expression.text))}</code></p>``` TO lt_js.
+    APPEND `    + (steps ? ``<p class="edge">Values read more than once, from the last</p><ol class="expression-steps">${steps}</ol>`` : '')` TO lt_js.
+    APPEND `    + (where ? ``<p class="edge">Where the values come from</p><ul class="expression-where">${where}</ul>`` : '');` TO lt_js.
+    APPEND `  if (!expression.optimized) { return whole; }` TO lt_js.
+    APPEND `  return ``<div class="vx-analysis-whole">${whole}</div><div class="vx-analysis-optimized">${optimizedPane(expression.optimized, note, link, sourceOf)}</div>``;` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `/* The derivation optimized: the formula reads its values by their names, and under where each name is what its statement` TO lt_js.
+    APPEND `   makes of the names it reads. The first level is the names of the formula, in its order; a line that reads names of its` TO lt_js.
+    APPEND `   own opens them one level down, folded, as the record's Optimized reading does. A name is opened once, where it is` TO lt_js.
+    APPEND `   first read. */` TO lt_js.
+    APPEND `function optimizedPane(optimized, note, link, sourceOf) {` TO lt_js.
+    APPEND `  const steps = new Map(optimized.steps.map(step => [step.name, step]));` TO lt_js.
+    APPEND `  const sourceLink = (step, label) => ``<button class="data-composed" title="Open this definition in source; Ctrl+Click opens beside" data-node="${escape(step.id)}" data-source="${escape(sou` &&
+           `rceOf(step))}" data-line="${step.line}">${label}</button>``;` TO lt_js.
+    APPEND `  const known = new Map([...optimized.where.map(item => [item.name, link(item)]),` TO lt_js.
+    APPEND `    ...optimized.steps.map(step => [step.name, ``<button class="data-composed" title="${escape(String(step.location).split('->')[0])} · line ${step.line}" data-node="${escape(step.id)}" data` &&
+           `-source="${escape(sourceOf(step))}" data-line="${step.line}" data-full="${escape(step.full)}" data-location="${escape(step.location)}">${escape(step.name)}</button>``])]);` TO lt_js.
+    APPEND `  const names = [...known.keys()].sort((a, b) => b.length - a.length);` TO lt_js.
+    APPEND `  const isName = character => /[A-Za-z0-9_\-\[\]\/₀-₉]/.test(character || '');` TO lt_js.
+    APPEND `  const found = text => {` TO lt_js.
+    APPEND `    const out = [];` TO lt_js.
+    APPEND `    for (let at = 0; at < text.length;) {` TO lt_js.
+    APPEND `      const name = isName(text[at - 1]) ? null : names.find(candidate => text.startsWith(candidate, at) && !isName(text[at + candidate.length]));` TO lt_js.
+    APPEND `      if (name) { out.push({ at, name }); at += name.length; } else { at++; }` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return out;` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const write = text => {` TO lt_js.
+    APPEND `    let out = '', at = 0;` TO lt_js.
+    APPEND `    for (const item of found(text)) {` TO lt_js.
+    APPEND `      if (item.at < at) continue;` TO lt_js.
+    APPEND `      out += escape(text.slice(at, item.at)) + known.get(item.name);` TO lt_js.
+    APPEND `      at = item.at + item.name.length;` TO lt_js.
+    APPEND `      const step = steps.get(item.name);` TO lt_js.
+    APPEND `      if (step && text.startsWith(' otherwise', at)) {` TO lt_js.
+    APPEND `        out += ' ' + sourceLink(step, 'otherwise');` TO lt_js.
+    APPEND `        at += ' otherwise'.length;` TO lt_js.
+    APPEND `      }` TO lt_js.
+    APPEND `    }` TO lt_js.
+    APPEND `    return out + escape(text.slice(at));` TO lt_js.
+    APPEND `  };` TO lt_js.
+    APPEND `  const reads = text => [...new Set(found(text).map(item => item.name).filter(name => steps.has(name)))];` TO lt_js.
+    APPEND `  const done = new Set(), roots = [], queue = reads(optimized.text).map(name => ({ name, into: roots }));` TO lt_js.
+    APPEND `  while (queue.length) {` TO lt_js.
+    APPEND `    const entry = queue.shift();` TO lt_js.
+    APPEND `    if (done.has(entry.name)) { continue; }` TO lt_js.
+    APPEND `    done.add(entry.name);` TO lt_js.
+    APPEND `    entry.parts = [];` TO lt_js.
+    APPEND `    entry.into.push(entry);` TO lt_js.
+    APPEND `    reads(steps.get(entry.name).text).forEach(name => queue.push({ name, into: entry.parts }));` TO lt_js.
+    APPEND `  }` TO lt_js.
+    APPEND `  const list = entries => !entries.length ? '' : ``<ul class="expression-decode">${entries.map(entry => {` TO lt_js.
+    APPEND `    const line = ``<code>${known.get(entry.name)} = ${write(steps.get(entry.name).text)}</code>``;` TO lt_js.
+    APPEND `    return entry.parts.length ? ``<li class="more"><details><summary>${line}</summary>${list(entry.parts)}</details></li>`` : ``<li>${line}</li>``;` TO lt_js.
+    APPEND `  }).join('')}</ul>``;` TO lt_js.
+    APPEND `  const where = sourceRows(optimized.where, link);` TO lt_js.
+    APPEND `  const alternatives = /^(.+?) = \{([^{}]+)\}$/.exec(optimized.text);` TO lt_js.
+    APPEND `  const alternativesView = alternatives ? ``<p class="edge">Statically possible definitions of <code>${escape(alternatives[1])}</code>; the executed path is known only after a run.</p><ol cl` &&
+           `ass="expression-alternatives">${alternatives[2].split(' | ').map(part => {` TO lt_js.
+    APPEND `    const match = /^(.*?)(?: when (.+)| otherwise)$/.exec(part);` TO lt_js.
+    APPEND `    if (!match) return ``<li><code>${write(part)}</code></li>``;` TO lt_js.
+    APPEND `    const value = match[1], condition = match[2];` TO lt_js.
+    APPEND `    const step = steps.get(value);` TO lt_js.
+    APPEND `    const owner = step && String(step.location || '').split('->')[0];` TO lt_js.
+    APPEND `    const change = step && /^([\w\[\]₀-₉-]+) ([+-]) (.+)$/.exec(step.text);` TO lt_js.
+    APPEND `    const calculation = change ? ``<div class="expression-change">input: <code>${write(change[1])}</code> · change: <code>${escape(change[2])} ${write(change[3])}</code> · result: <code>${wr` &&
+           `ite(value)}</code></div>``` TO lt_js.
+    APPEND `      : step ? ``<div class="expression-change">result: <code>${write(value)} = ${write(step.text)}</code></div>`` : '';` TO lt_js.
+    APPEND `    const details = ``${calculation}${step ? ``<div class="edge">source: ${sourceLink(step, escape(owner || 'Open code'))}</div>`` : ''}``;` TO lt_js.
+    APPEND `    const heading = ``<code>${write(value)}</code>${owner ? `` <span class="edge">· ${escape(owner)}</span>`` : ''}``;` TO lt_js.
+    APPEND `    return condition ? ``<li>${heading}<span class="edge">when ${escape(condition)}</span>${details}</li>``` TO lt_js.
+    APPEND `      : ``<li><details><summary>${heading} <span class="edge">· condition not identified</span></summary>${details}<div class="edge">${step ? sourceLink(step, 'otherwise') : 'otherwise'}: no` &&
+           ` branch guard is known for this definition.</div></details></li>``;` TO lt_js.
+    APPEND `  }).join('')}</ol>`` : ``<p><code>${write(optimized.text)}</code></p>``;` TO lt_js.
+    APPEND `  return ``<p class="edge">Expression - optimized: each value by its name, opened under where</p>${note}${alternativesView}``` TO lt_js.
+    APPEND `    + (roots.length ? ``<p class="edge">where</p>${list(roots)}`` : '')` TO lt_js.
+    APPEND `    + (where ? ``<p class="edge">Where the values come from</p><ul class="expression-where">${where}</ul>`` : '');` TO lt_js.
+    APPEND `}` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `module.exports = { symbolic, formulaPane, expressionPane, layoutAlternatives, escape, selectPreview };` TO lt_js.
+    APPEND `` TO lt_js.
+    APPEND `return module.exports;})({exports:{}});` TO lt_js.
+    APPEND `return {...require('./value-origin-formula'),...require('./value-origin-formula-html')};})();` TO lt_js.
     APPEND `renderFormula(JSON.parse(document.getElementById('model').textContent).MODEL);` TO lt_js.
     rv_js = concat_lines_of( table = lt_js sep = cl_abap_char_utilities=>newline ).
   ENDMETHOD.
