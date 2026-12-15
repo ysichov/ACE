@@ -16,6 +16,7 @@ public section.
   data MV_CALC_PATH type BOOLEAN .
   data MV_WITH_PARAMS type BOOLEAN .
   data MV_SHOW_EXT type BOOLEAN .
+  data mv_scheme_only type abap_bool.
   data mv_map_methods type abap_bool.
   data mv_tree type abap_bool value abap_true.
   data mo_tree type ref to cl_gui_html_viewer.
@@ -853,17 +854,14 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       DATA(lv_depth) = mo_viewer->mo_window->m_hist_depth.
 
       button  = VALUE #(
-       ( function = 'CLASSES' icon = CONV #( icon_structure ) text = 'Classes' )
-       ( function = 'METHODS' icon = CONV #( icon_complete ) text = 'Methods' )
-       ( butn_type = 3 )
-       ( function = 'TREE' icon = CONV #( icon_structure ) text = 'Hierarchy' )
-       ( function = 'GRAPH' icon = CONV #( icon_workflow_process ) text = 'Mermaid' )
-       ( butn_type = 3 )
        ( function = 'TB'       icon = CONV #( icon_view_expand_vertical )   quickinfo = 'Vertical'   text = '' )
        ( function = 'LR'       icon = CONV #( icon_view_expand_horizontal ) quickinfo = 'Horizontal' text = '' )
        ( butn_type = 3 )
-       ( function = 'CALLS'        icon = CONV #( icon_workflow_process ) quickinfo = 'Calls Flow'              text = 'Calls Flow' )
-       ( function = 'FLOW'         icon = CONV #( icon_wizard )           quickinfo = 'Control-structure scheme of the current unit' text = 'Flow Scheme' )
+       ( function = 'MAP_LEVEL' icon = CONV #( icon_structure ) quickinfo = 'Switch between classes and methods' text = 'Classes' )
+       ( function = 'MAP_VIEW' icon = CONV #( icon_workflow_process ) quickinfo = 'Switch between hierarchy and Mermaid' text = 'Hierarchy' )
+       ( butn_type = 3 )
+       ( function = 'CALLS' icon = CONV #( icon_workflow_process ) quickinfo = 'Toggle calls flow and map' text = 'Calls Flow' )
+       ( function = 'FLOW' icon = CONV #( icon_wizard ) quickinfo = 'Toggle flow scheme and map' text = 'Flow Scheme' )
        ( butn_type = 3 )
        ( function = 'TOGGLE_CALC'  icon = CONV #( icon_biw_formula )      quickinfo = 'Toggle: show all steps / only calculated' text = 'Show All Steps' )
        ( function = 'TOGGLE_PARAMS' icon = CONV #( icon_parameter )       quickinfo = 'Toggle: show / hide call parameters'      text = 'Show Params' )
@@ -901,6 +899,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
       mo_viewer = io_debugger.
       mv_type = i_type.
+      mv_scheme_only = xsdbool( i_type = 'SCHEME' ).
 
       CHECK ZCL_ACE=>i_mermaid_active = abap_true.
 
@@ -992,10 +991,12 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         RETURN.
       ENDIF.
 
-      IF fcode = 'CLASSES' OR fcode = 'METHODS'.
-        mv_map_methods = xsdbool( fcode = 'METHODS' ).
-      ELSEIF fcode = 'TREE' OR fcode = 'GRAPH'.
-        mv_tree = xsdbool( fcode = 'TREE' ).
+      IF fcode = 'MAP_LEVEL'.
+        mv_map_methods = xsdbool( mv_map_methods = abap_false ).
+      ELSEIF fcode = 'MAP_VIEW'.
+        mv_tree = xsdbool( mv_tree = abap_false ).
+      ELSEIF ( fcode = 'CALLS' AND mv_type = 'CALLS' ) OR ( fcode = 'FLOW' AND mv_type = 'SCHEME' ).
+        mv_type = 'CMAP'.
       ELSEIF fcode = 'LR' OR fcode = 'TB'.
         mv_direction = fcode.
       ELSEIF fcode = 'TOGGLE_CALC'.
@@ -1110,7 +1111,13 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     APPEND 'body{font:14px Segoe UI,Arial;color:#314967;margin:14px}ul{list-style:none;padding-left:20px;border-left:1px solid #b8cde3;margin:0 0 0 9px}' TO lt_html.
     APPEND 'li{padding:3px 0;white-space:nowrap}button,b{display:inline-block;width:20px;border:0;background:white;color:#225384;cursor:pointer}' TO lt_html.
     APPEND 'a,span{display:inline-block;padding:4px 9px;border-radius:4px;background:#e7f1ff;color:#143963;text-decoration:none}' TO lt_html.
-    APPEND 'a:hover,a:focus{outline:1px solid #1473c9}.prog{background:#ffe6b7}span{background:#ffeae7}#tree{border:0;padding:0}</style></head>' TO lt_html.
+    APPEND 'a:hover,a:focus{outline:1px solid #1473c9}.prog{background:#ffe6b7}span{background:#ffeae7}#tree{border:0;padding:0}' TO lt_html.
+    IF mv_direction = 'LR'.
+      APPEND 'li{display:flex;align-items:center}li>*{flex:none}li>ul{margin-left:18px;padding-left:14px;position:relative}' TO lt_html.
+      APPEND 'li>ul:before,li>ul>li:before{content:"";position:absolute;width:14px;left:-14px;top:50%;border-top:1px solid #b8cde3}' TO lt_html.
+      APPEND 'li>ul>li{position:relative}li>ul:before{width:18px;left:-18px}' TO lt_html.
+    ENDIF.
+    APPEND '</style></head>' TO lt_html.
     APPEND '<body><ul id="tree"></ul><div style="display:none" id="data">' TO lt_html.
     APPEND LINES OF it_page TO lt_html.
     APPEND '</div><script>' TO lt_html.
@@ -1384,48 +1391,32 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
     CHECK mo_toolbar IS BOUND.
 
     DATA(lv_map) = xsdbool( mv_type = 'CMAP' ).
+    DATA(lv_nav) = xsdbool( mv_scheme_only = abap_false ).
+    DATA(lv_calls) = xsdbool( mv_type = 'CALLS' ).
     DATA(lv_graph) = xsdbool( lv_map = abap_false OR mv_tree = abap_false ).
-    mo_toolbar->set_button_visible( fcode = 'CLASSES' visible = lv_map ).
-    mo_toolbar->set_button_visible( fcode = 'METHODS' visible = lv_map ).
-    mo_toolbar->set_button_visible( fcode = 'TREE' visible = lv_map ).
-    mo_toolbar->set_button_visible( fcode = 'GRAPH' visible = lv_map ).
-    mo_toolbar->set_button_visible( fcode = 'LR' visible = lv_graph ).
-    mo_toolbar->set_button_visible( fcode = 'TB' visible = lv_graph ).
+    mo_toolbar->set_button_visible( fcode = 'MAP_LEVEL' visible = lv_map ).
+    mo_toolbar->set_button_visible( fcode = 'MAP_VIEW' visible = lv_map ).
     mo_toolbar->set_button_visible( fcode = 'TEXT' visible = lv_graph ).
     mo_toolbar->set_button_visible( fcode = 'PERR' visible = lv_graph ).
     mo_toolbar->set_button_visible( fcode = 'TOGGLE_ALLM' visible = xsdbool( mv_type = 'CALLS' ) ).
-    IF lv_map = abap_true.
-      mo_toolbar->set_button_info( fcode = 'CLASSES' text = COND #( WHEN mv_map_methods = abap_false THEN '[Classes]' ELSE 'Classes' ) ).
-      mo_toolbar->set_button_info( fcode = 'METHODS' text = COND #( WHEN mv_map_methods = abap_true THEN '[Methods]' ELSE 'Methods' ) ).
-      mo_toolbar->set_button_info( fcode = 'TREE' text = COND #( WHEN mv_tree = abap_true THEN '[Hierarchy]' ELSE 'Hierarchy' ) ).
-      mo_toolbar->set_button_info( fcode = 'GRAPH' text = COND #( WHEN mv_tree = abap_false THEN '[Mermaid]' ELSE 'Mermaid' ) ).
+    IF lv_nav = abap_true.
+      mo_toolbar->set_button_info( fcode = 'MAP_LEVEL'
+        text = COND #( WHEN mv_map_methods = abap_true THEN 'Methods' ELSE 'Classes' ) ).
+      mo_toolbar->set_button_info( fcode = 'MAP_VIEW'
+        text = COND #( WHEN mv_tree = abap_true THEN 'Hierarchy' ELSE 'Mermaid' ) ).
+      mo_toolbar->set_button_info( fcode = 'CALLS' text = COND #( WHEN lv_calls = abap_true THEN '[Calls Flow]' ELSE 'Calls Flow' ) ).
+      mo_toolbar->set_button_info( fcode = 'FLOW' text = COND #( WHEN mv_type = 'SCHEME' THEN '[Flow Scheme]' ELSE 'Flow Scheme' ) ).
     ENDIF.
-
-    " The branch scheme is built from one include's own source: nothing about
-    " call flows, parameters or history depth applies. Only layout direction
-    " and the diagram text / parse error stay.
-    IF mv_type = 'SCHEME'.
-      mo_toolbar->set_button_visible( fcode = 'CALLS'         visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'FLOW'          visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'TOGGLE_CALC'   visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'TOGGLE_PARAMS' visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'TOGGLE_EXT'    visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'TOGGLE_ALLM'   visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'DEPTH_M'       visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'DEPTH'         visible = space ).
-      mo_toolbar->set_button_visible( fcode = 'DEPTH_P'       visible = space ).
-      RETURN.
-    ENDIF.
-
-    " Expanding stretches of operations only means something on the scheme
-    mo_toolbar->set_button_visible( fcode = 'SCHEXP' visible = space ).
-
-    DATA lv_flow_vis TYPE c LENGTH 1.
-    lv_flow_vis = COND #( WHEN mv_type = 'CMAP' THEN space ELSE 'X' ).
-    mo_toolbar->set_button_visible( fcode = 'CALLS'         visible = lv_flow_vis ).
-    mo_toolbar->set_button_visible( fcode = 'FLOW'          visible = lv_flow_vis ).
-    mo_toolbar->set_button_visible( fcode = 'TOGGLE_CALC'   visible = lv_flow_vis ).
-    mo_toolbar->set_button_visible( fcode = 'TOGGLE_PARAMS' visible = lv_flow_vis ).
+    mo_toolbar->set_button_visible( fcode = 'CALLS' visible = lv_nav ).
+    mo_toolbar->set_button_visible( fcode = 'FLOW' visible = lv_nav ).
+    mo_toolbar->set_button_visible( fcode = 'SCHEXP' visible = xsdbool( mv_type = 'SCHEME' ) ).
+    mo_toolbar->set_button_visible( fcode = 'TOGGLE_CALC' visible = lv_calls ).
+    mo_toolbar->set_button_visible( fcode = 'TOGGLE_PARAMS' visible = lv_calls ).
+    DATA(lv_depth_vis) = xsdbool( mv_type <> 'SCHEME' ).
+    mo_toolbar->set_button_visible( fcode = 'TOGGLE_EXT' visible = lv_depth_vis ).
+    mo_toolbar->set_button_visible( fcode = 'DEPTH_M' visible = lv_depth_vis ).
+    mo_toolbar->set_button_visible( fcode = 'DEPTH' visible = lv_depth_vis ).
+    mo_toolbar->set_button_visible( fcode = 'DEPTH_P' visible = lv_depth_vis ).
   endmethod.
 
 
