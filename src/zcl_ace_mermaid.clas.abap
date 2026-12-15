@@ -16,6 +16,10 @@ public section.
   data MV_CALC_PATH type BOOLEAN .
   data MV_WITH_PARAMS type BOOLEAN .
   data MV_SHOW_EXT type BOOLEAN .
+  data mv_map_methods type abap_bool.
+  data mv_tree type abap_bool value abap_true.
+  data mo_tree type ref to cl_gui_html_viewer.
+  methods show_tree importing it_page type w3htmltab.
   data MV_ALL_METHODS type BOOLEAN .
   data MV_DIRECTION type UI_FUNC .
 
@@ -181,11 +185,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
                             AND ( mo_viewer->mv_package IS NOT INITIAL
                                OR mo_viewer->mt_pkg_objects IS NOT INITIAL ) ).
 
-    " Aggregate methods into class/program nodes only in the default package
-    " overview. When "All Methods" is on, keep method-level nodes (the original
-    " detailed view) so the package graph shows individual methods and their
-    " method->method calls, exactly like the single-class focus view.
-    DATA(lv_aggregate) = xsdbool( lv_pkg_mode = abap_true AND mv_all_methods = abap_false ).
+    DATA(lv_aggregate) = xsdbool( mv_map_methods = abap_false ).
 
     " --- 1. Collect all METHOD units directly from the parsed scan
     "     (METHOD..ENDMETHOD in t_keywords). This does NOT depend on
@@ -353,6 +353,9 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         READ TABLE mo_viewer->mt_pkg_objects INTO ls_po WITH KEY prog = lv_owner.
         DATA(lv_is_class) = xsdbool( sy-subrc = 0
                              AND ( ls_po-obj_type = 'CLAS' OR ls_po-obj_type = 'INTF' ) ).
+        IF lv_pkg_mode = abap_false AND <pm>-real_class IS NOT INITIAL.
+          lv_is_class = abap_true.
+        ENDIF.
         IF lv_is_class = abap_true.
           " global class / interface method — keep only public ones in the overview.
           " If RTTI knew this class, honour it; otherwise fall back to keeping the method.
@@ -378,7 +381,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
         DATA(lv_kind) = COND string( WHEN lv_is_class = abap_true THEN 'CLAS' ELSE 'PROG' ).
         DATA(lv_name) = COND string(
-          WHEN lv_is_class = abap_true AND ls_po-obj_name IS NOT INITIAL THEN ls_po-obj_name
+          WHEN lv_is_class = abap_true AND lv_pkg_mode = abap_true AND ls_po-obj_name IS NOT INITIAL THEN ls_po-obj_name
           WHEN lv_is_class = abap_true THEN <pm>-class
           WHEN ls_po-obj_name IS NOT INITIAL THEN ls_po-obj_name
           ELSE lv_owner ).
@@ -403,7 +406,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
     " --- 2. Selected method from cursor position (m_prg-line inside a method) ---
     lv_sel = 0.
-    IF lv_pkg_mode = abap_false.
+    IF lv_pkg_mode = abap_false AND lv_aggregate = abap_false AND lv_focus IS INITIAL.
       LOOP AT lt_meth ASSIGNING FIELD-SYMBOL(<ms>)
         WHERE include = lo_win->m_prg-include AND row_from > 0.
         IF lo_win->m_prg-line >= <ms>-row_from AND lo_win->m_prg-line <= <ms>-row_to.
@@ -497,7 +500,15 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       ENDLOOP.
     ENDLOOP.
 
-    IF lv_aggregate = abap_true.
+    IF lv_aggregate = abap_true OR lv_pkg_mode = abap_true.
+      IF lv_aggregate = abap_false.
+        LOOP AT lt_meth ASSIGNING FIELD-SYMBOL(<unit>).
+          <unit>-agg_id = <unit>-node_id.
+          IF <unit>-real_class IS INITIAL.
+            <unit>-disp_class = 'Programs'.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
       TYPES: BEGIN OF lty_call_stack,
                stacklevel TYPE i,
                node_id    TYPE string,
@@ -507,18 +518,17 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       DATA lt_static_edge TYPE STANDARD TABLE OF lty_edge WITH DEFAULT KEY.
       DATA lt_call_stack TYPE STANDARD TABLE OF lty_call_stack WITH DEFAULT KEY.
       DATA lt_pkg_root_prog TYPE HASHED TABLE OF program WITH UNIQUE KEY table_line.
-      DATA lv_flow_used TYPE abap_bool.
 
       lt_method_edge = lt_edge.
 
-      IF mv_all_methods = abap_false.
+      IF lv_pkg_mode = abap_true.
         LOOP AT lt_meth INTO DATA(ls_root_meth)
           WHERE node_id IS NOT INITIAL AND disp_class = 'Programs'.
           INSERT ls_root_meth-program INTO TABLE lt_pkg_root_prog.
         ENDLOOP.
       ENDIF.
 
-      IF mv_all_methods = abap_false AND lt_pkg_root_prog IS NOT INITIAL.
+      IF lt_pkg_root_prog IS NOT INITIAL.
         DATA(lv_old_depth) = lo_win->m_hist_depth.
         DATA(lt_old_steps) = mo_viewer->mo_window->mt_steps.
         DATA(lv_old_step)  = mo_viewer->mo_window->m_step.
@@ -540,6 +550,9 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
               LOOP AT lt_meth INTO DATA(ls_flow_meth)
                 WHERE agg_id IS NOT INITIAL.
                 CHECK to_upper( ls_flow_meth-real_class ) = lv_step_class.
+                IF lv_aggregate = abap_false AND ls_flow_meth-name <> ls_flow_step-eventname.
+                  CONTINUE.
+                ENDIF.
                 lv_flow_node = ls_flow_meth-agg_id.
                 EXIT.
               ENDLOOP.
@@ -574,10 +587,6 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         mo_viewer->mo_window->m_step   = lv_old_step.
         lo_win->mt_stack    = lt_old_stack.
         lo_win->mt_calls    = lt_old_calls.
-        IF lt_flow_edge IS NOT INITIAL.
-          lt_edge = lt_flow_edge.
-          lv_flow_used = abap_true.
-        ENDIF.
       ENDIF.
 
       LOOP AT lt_method_edge INTO DATA(ls_edge_raw).
@@ -597,20 +606,9 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         ENDIF.
       ENDLOOP.
 
-      " Path Only  → only the execution-path edges (flow scan).
-      " All Methods → every parsed call edge (static). Keeping static in both
-      " modes made the toggle almost invisible: static edges dominated and the
-      " ~flow edges added on top were mostly redundant after dedup.
-      IF lv_flow_used = abap_true.
-        " Flow gives internal path edges; keep external static edges so
-        " calls to standard/other objects still show under "Show External".
-        lt_edge = lt_flow_edge.
-        LOOP AT lt_static_edge INTO DATA(ls_ext_only) WHERE external = abap_true.
-          APPEND ls_ext_only TO lt_edge.
-        ENDLOOP.
-      ELSE.
-        lt_edge = lt_static_edge.
-      ENDIF.
+      " Both projections include parsed calls and resolved dynamic targets.
+      lt_edge = lt_static_edge.
+      APPEND LINES OF lt_flow_edge TO lt_edge.
 
       LOOP AT lt_meth ASSIGNING FIELD-SYMBOL(<ma>) WHERE agg_id IS NOT INITIAL.
         <ma>-node_id = <ma>-agg_id.
@@ -705,11 +703,42 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         APPEND VALUE ts_node_map(
           node_id = ls_nmap-node_id
           class   = COND #( WHEN ls_nmap-real_class IS NOT INITIAL THEN ls_nmap-real_class ELSE ls_nmap-class )
-          event   = COND #( WHEN ls_nmap-name IS NOT INITIAL AND ls_nmap-class <> 'Programs' THEN 'METHOD' ELSE '' )
+          event   = COND #( WHEN ls_nmap-name IS NOT INITIAL AND ls_nmap-real_class IS NOT INITIAL THEN 'METHOD' ELSE '' )
           name    = ls_nmap-name
           include = ls_nmap-include ) TO mt_node_map.
       ENDIF.
     ENDLOOP.
+
+    DATA lt_page TYPE w3htmltab.
+    IF mv_tree = abap_true.
+      LOOP AT mt_node_map INTO DATA(ls_item).
+        READ TABLE lt_meth INTO DATA(ls_unit) WITH KEY node_id = ls_item-node_id.
+        CHECK sy-subrc = 0.
+        IF lv_sel > 0 AND ls_item-node_id <> lv_sel_id AND NOT line_exists( lt_edge[ to_id = ls_item-node_id ] ).
+          CONTINUE.
+        ENDIF.
+        DATA(lv_caption) = COND string( WHEN lv_aggregate = abap_true THEN ls_unit-disp_name
+          WHEN ls_unit-real_class IS INITIAL THEN ls_unit-name
+          ELSE |{ ls_unit-real_class } => { ls_unit-name }| ).
+        DATA(lv_kind_css) = COND string( WHEN ls_unit-disp_class = 'Programs' THEN 'prog' ELSE 'unit' ).
+        APPEND |<a class="{ lv_kind_css }" id="{ ls_item-node_id }" href="sapevent:acenode_{ ls_item-node_id }">| TO lt_page.
+        APPEND escape( val = lv_caption format = cl_abap_format=>e_html_text ) TO lt_page.
+        APPEND '</a>' TO lt_page.
+      ENDLOOP.
+      IF mv_show_ext = abap_true.
+        LOOP AT lt_ext INTO DATA(ls_external).
+          APPEND |<span id="{ ls_external-node_id }">| TO lt_page.
+          APPEND escape( val = ls_external-label format = cl_abap_format=>e_html_text ) TO lt_page.
+          APPEND '</span>' TO lt_page.
+        ENDLOOP.
+      ENDIF.
+      LOOP AT lt_edge INTO DATA(ls_link).
+        CHECK ls_link-external = abap_false OR mv_show_ext = abap_true.
+        APPEND |<i data-from="{ ls_link-from_id }" data-to="{ ls_link-to_id }"></i>| TO lt_page.
+      ENDLOOP.
+      show_tree( lt_page ).
+      RETURN.
+    ENDIF.
 
     " which classes have visible internal nodes
     LOOP AT lt_meth INTO ls_meth.
@@ -778,6 +807,10 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
             ENDLOOP.
           ENDIF.
           lv_node_label2 = zcl_ace_flow=>clean_label( lv_node_label2 ).
+          IF ls_meth-disp_class = 'Programs'.
+            mm_string = |{ mm_string }  { ls_meth-node_id }["{ lv_node_label2 }"]:::prog\n|.
+            CONTINUE.
+          ENDIF.
           DATA(lv_style) = COND string( WHEN ls_meth-node_id = lv_sel_id THEN 'focus' ELSE 'unit' ).
           mm_string = |{ mm_string }  { ls_meth-node_id }["{ lv_title }<br/>{ lv_node_label2 }"]:::{ lv_style }\n|.
         ENDLOOP.
@@ -792,23 +825,16 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       ENDLOOP.
     ENDIF.
 
-    " At most one line between any two nodes (ignore direction / duplicates)
-    DATA lt_pair TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line.
+    " Directed pairs were deduplicated before rendering either view.
     LOOP AT lt_edge INTO DATA(ls_ed).
       IF ls_ed-external = abap_true AND mv_show_ext = abap_false. CONTINUE. ENDIF.
-      DATA(lv_pair) = COND string(
-        WHEN ls_ed-from_id < ls_ed-to_id
-        THEN |{ ls_ed-from_id }->{ ls_ed-to_id }|
-        ELSE |{ ls_ed-to_id }->{ ls_ed-from_id }| ).
-      IF line_exists( lt_pair[ table_line = lv_pair ] ). CONTINUE. ENDIF.
-      INSERT lv_pair INTO TABLE lt_pair.
       mm_string = |{ mm_string }  { ls_ed-from_id } --> { ls_ed-to_id }\n|.
     ENDLOOP.
 
     IF mv_show_ext = abap_true.
       mm_string = |{ mm_string }classDef ext fill:#FDECEA,stroke:#E06666,color:#000\n|.
     ENDIF.
-    IF lv_aggregate = abap_true.
+    IF lv_aggregate = abap_true OR lv_pkg_mode = abap_true.
       mm_string = |{ mm_string }classDef prog fill:#FFF2CC,stroke:#D6B656,color:#000\n|.
       mm_string = |{ mm_string }classDef cls fill:#E8E6FF,stroke:#9673A6,color:#000\n|.
     ENDIF.
@@ -827,6 +853,12 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
       DATA(lv_depth) = mo_viewer->mo_window->m_hist_depth.
 
       button  = VALUE #(
+       ( function = 'CLASSES' icon = CONV #( icon_structure ) text = 'Classes' )
+       ( function = 'METHODS' icon = CONV #( icon_complete ) text = 'Methods' )
+       ( butn_type = 3 )
+       ( function = 'TREE' icon = CONV #( icon_structure ) text = 'Hierarchy' )
+       ( function = 'GRAPH' icon = CONV #( icon_workflow_process ) text = 'Mermaid' )
+       ( butn_type = 3 )
        ( function = 'TB'       icon = CONV #( icon_view_expand_vertical )   quickinfo = 'Vertical'   text = '' )
        ( function = 'LR'       icon = CONV #( icon_view_expand_horizontal ) quickinfo = 'Horizontal' text = '' )
        ( butn_type = 3 )
@@ -874,7 +906,7 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
 
       CASE mv_type.
         WHEN 'CALLS'. text = 'Calls flow'.
-        WHEN 'CMAP'.  text = 'Class map'.
+        WHEN 'CMAP'.  text = 'Map'.
         WHEN 'SCHEME'. text = 'Branch scheme'.
       ENDCASE.
 
@@ -960,7 +992,11 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
         RETURN.
       ENDIF.
 
-      IF fcode = 'LR' OR fcode = 'TB'.
+      IF fcode = 'CLASSES' OR fcode = 'METHODS'.
+        mv_map_methods = xsdbool( fcode = 'METHODS' ).
+      ELSEIF fcode = 'TREE' OR fcode = 'GRAPH'.
+        mv_tree = xsdbool( fcode = 'TREE' ).
+      ELSEIF fcode = 'LR' OR fcode = 'TB'.
         mv_direction = fcode.
       ELSEIF fcode = 'TOGGLE_CALC'.
         mv_calc_path = COND #( WHEN mv_calc_path = abap_true THEN abap_false ELSE abap_true ).
@@ -1056,11 +1092,54 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
   endmethod.
 
 
+  METHOD show_tree.
+    DATA lo_graph TYPE REF TO cl_gui_html_viewer.
+    IF mo_diagram IS BOUND.
+      CALL METHOD mo_diagram->('GET_HTML_VIEWER') RECEIVING result = lo_graph.
+      IF lo_graph IS BOUND. lo_graph->set_visible( space ). ENDIF.
+    ENDIF.
+    IF mo_tree IS NOT BOUND.
+      CREATE OBJECT mo_tree EXPORTING parent = mo_mm_container.
+      DATA lt_events TYPE cntl_simple_events.
+      APPEND VALUE #( eventid = cl_gui_html_viewer=>m_id_sapevent appl_event = abap_true ) TO lt_events.
+      mo_tree->set_registered_events( events = lt_events ).
+      SET HANDLER on_node_click FOR mo_tree.
+    ENDIF.
+    DATA lt_html TYPE w3htmltab.
+    APPEND '<!doctype html><html><head><meta http-equiv="X-UA-Compatible" content="IE=edge"><style>' TO lt_html.
+    APPEND 'body{font:14px Segoe UI,Arial;color:#314967;margin:14px}ul{list-style:none;padding-left:20px;border-left:1px solid #b8cde3;margin:0 0 0 9px}' TO lt_html.
+    APPEND 'li{padding:3px 0;white-space:nowrap}button,b{display:inline-block;width:20px;border:0;background:white;color:#225384;cursor:pointer}' TO lt_html.
+    APPEND 'a,span{display:inline-block;padding:4px 9px;border-radius:4px;background:#e7f1ff;color:#143963;text-decoration:none}' TO lt_html.
+    APPEND 'a:hover,a:focus{outline:1px solid #1473c9}.prog{background:#ffe6b7}span{background:#ffeae7}#tree{border:0;padding:0}</style></head>' TO lt_html.
+    APPEND '<body><ul id="tree"></ul><div style="display:none" id="data">' TO lt_html.
+    APPEND LINES OF it_page TO lt_html.
+    APPEND '</div><script>' TO lt_html.
+    APPEND 'var nodes={},children={},incoming={},seen={},ids=[],tree=document.getElementById("tree");' TO lt_html.
+    APPEND 'var items=document.querySelectorAll("#data [id]"),links=document.querySelectorAll("#data i");' TO lt_html.
+    APPEND 'for(var i=0;i<items.length;i++){var id=items[i].id;ids.push(id);nodes[id]=items[i];children[id]=[];}' TO lt_html.
+    APPEND 'for(i=0;i<links.length;i++){var a=links[i].getAttribute("data-from"),b=links[i].getAttribute("data-to");if(nodes[a]&&nodes[b]){children[a].push(b);incoming[b]=true;}}' TO lt_html.
+    APPEND 'function draw(root){var stack=[[root,tree]];while(stack.length){var pair=stack.pop(),id=pair[0],li=document.createElement("li"),copy=nodes[id].cloneNode(true);' TO lt_html.
+    APPEND 'copy.removeAttribute("id");pair[1].appendChild(li);var branch=!seen[id]&&children[id].length,btn=document.createElement(branch?"button":"b");' TO lt_html.
+    APPEND 'btn.textContent=branch?"-":seen[id]?"\u21aa":"";li.appendChild(btn);li.appendChild(copy);seen[id]=true;if(!branch)continue;' TO lt_html.
+    APPEND 'var list=document.createElement("ul");li.appendChild(list);btn.onclick=function(){var u=this.parentNode.lastChild;u.style.display=u.style.display==="none"?"":"none";this.textContent=u.style.display?"+" : "-";};' TO lt_html.
+    APPEND 'for(var k=children[id].length-1;k>=0;k--)stack.push([children[id][k],list]);}}' TO lt_html.
+    APPEND 'ids.forEach(function(id){if(!incoming[id])draw(id);});ids.forEach(function(id){if(!seen[id])draw(id);});</script></body></html>' TO lt_html.
+    DATA lv_url TYPE w3url.
+    mo_tree->load_data( IMPORTING assigned_url = lv_url CHANGING data_table = lt_html EXCEPTIONS OTHERS = 1 ).
+    IF sy-subrc <> 0.
+      MESSAGE 'Cannot load map hierarchy' TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ENDIF.
+    mo_tree->show_url( url = lv_url ).
+    mo_tree->set_visible( 'X' ).
+  ENDMETHOD.
+
   method OPEN_MERMAID.
 
       CHECK ZCL_ACE=>i_mermaid_active = abap_true.
 
       TRY.
+          IF mo_tree IS BOUND. mo_tree->set_visible( space ). ENDIF.
           IF mo_diagram IS INITIAL.
             CLEAR mv_click_registered.
             CREATE OBJECT mo_diagram TYPE ('ZCL_WD_GUI_MERMAID_JS_DIAGRAM')
@@ -1094,6 +1173,10 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
           CALL METHOD mo_diagram->('SET_SOURCE_CODE_STRING')
             EXPORTING source_code = add_click_directives( i_mm_string ).
           CALL METHOD mo_diagram->('DISPLAY').
+          IF mo_tree IS BOUND.
+            CALL METHOD mo_diagram->('GET_HTML_VIEWER') RECEIVING result = lo_html.
+            IF lo_html IS BOUND. lo_html->set_visible( 'X' ). ENDIF.
+          ENDIF.
         CATCH cx_root.
           CLEAR: mo_diagram,
                  mo_toolbar,
@@ -1299,6 +1382,24 @@ CLASS ZCL_ACE_MERMAID IMPLEMENTATION.
   method APPLY_TOOLBAR_MODE.
     " Flow-only buttons make no sense on the static Map — hide them there.
     CHECK mo_toolbar IS BOUND.
+
+    DATA(lv_map) = xsdbool( mv_type = 'CMAP' ).
+    DATA(lv_graph) = xsdbool( lv_map = abap_false OR mv_tree = abap_false ).
+    mo_toolbar->set_button_visible( fcode = 'CLASSES' visible = lv_map ).
+    mo_toolbar->set_button_visible( fcode = 'METHODS' visible = lv_map ).
+    mo_toolbar->set_button_visible( fcode = 'TREE' visible = lv_map ).
+    mo_toolbar->set_button_visible( fcode = 'GRAPH' visible = lv_map ).
+    mo_toolbar->set_button_visible( fcode = 'LR' visible = lv_graph ).
+    mo_toolbar->set_button_visible( fcode = 'TB' visible = lv_graph ).
+    mo_toolbar->set_button_visible( fcode = 'TEXT' visible = lv_graph ).
+    mo_toolbar->set_button_visible( fcode = 'PERR' visible = lv_graph ).
+    mo_toolbar->set_button_visible( fcode = 'TOGGLE_ALLM' visible = xsdbool( mv_type = 'CALLS' ) ).
+    IF lv_map = abap_true.
+      mo_toolbar->set_button_info( fcode = 'CLASSES' text = COND #( WHEN mv_map_methods = abap_false THEN '[Classes]' ELSE 'Classes' ) ).
+      mo_toolbar->set_button_info( fcode = 'METHODS' text = COND #( WHEN mv_map_methods = abap_true THEN '[Methods]' ELSE 'Methods' ) ).
+      mo_toolbar->set_button_info( fcode = 'TREE' text = COND #( WHEN mv_tree = abap_true THEN '[Hierarchy]' ELSE 'Hierarchy' ) ).
+      mo_toolbar->set_button_info( fcode = 'GRAPH' text = COND #( WHEN mv_tree = abap_false THEN '[Mermaid]' ELSE 'Mermaid' ) ).
+    ENDIF.
 
     " The branch scheme is built from one include's own source: nothing about
     " call flows, parameters or history depth applies. Only layout direction
